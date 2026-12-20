@@ -6,8 +6,8 @@ import java.util.List;
 
 public class ArtifactDefinition extends CardDefinition{
     private List<TriggerSpec> triggers = List.of();
-    private ActivatedAbilitySpec activatedAbility;
+    private List<ActivatedAbilitySpec> activatedAbilities = List.of();
 
     public List<TriggerSpec> getTriggers(){return triggers;}
-    public ActivatedAbilitySpec getActivatedAbility(){ return activatedAbility;}
+    public List<ActivatedAbilitySpec> getActivatedAbility(){ return activatedAbilities;}
 }
