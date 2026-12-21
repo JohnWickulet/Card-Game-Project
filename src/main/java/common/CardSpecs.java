@@ -1,26 +1,95 @@
 package common;
 
+import java.util.Set;
+
+/**
+ * Forge-inspired declarative card scripting records.
+ * Triggers, activated abilities, and events compose atomic EffectSpecs via
+ * onSuccess ("If you do, ...") and subAbility (chained follow-up effects).
+ */
 public class CardSpecs {
 
-    public enum CardType {UNIT,CHAMPION,UPGRADE,ARTIFACT,EVENT}
+    public enum CardType { UNIT, CHAMPION, UPGRADE, ARTIFACT, EVENT }
 
-    public enum Aspect {RED,GREEN,BLUE,BLACK}
+    public enum Aspect { RED, GREEN, BLUE, BLACK }
 
-    public enum Duration {END_OF_TURN, END_OF_ROUND, PERMANENT, WHILE_ATTACHED}
+    public enum Duration { END_OF_TURN, END_OF_ROUND, PERMANENT, WHILE_ATTACHED }
 
+    public enum Zone { DECK, HAND, BOARD, RESOURCE, DISCARD }
+
+    /**
+     * Atomic ability/effect node (mirrors MTG Forge's AbilityFactory DB$ entries).
+     */
     public record EffectSpec(
-            String type,
-            String target,
+            String api,
+            String defined,
+            String validTarget,
             String stat,
-            int value,
-            Duration duration
+            int amount,
+            Duration duration,
+            boolean optional,
+            EffectSpec onSuccess,
+            EffectSpec subAbility
     ) {}
 
-    public record TriggerSpec(String event, EffectSpec effect){}
+    /**
+     * Triggered ability (mirrors MTG Forge's T:Mode$ ... | Execute$ ...).
+     */
+    public record TriggerSpec(
+            String mode,
+            String phase,
+            Zone origin,
+            Zone destination,
+            String validCard,
+            String validSource,
+            String validTarget,
+            Set<Zone> triggerZones,
+            boolean optional,
+            String description,
+            EffectSpec execute
+    ) {
+        public TriggerSpec {
+            triggerZones = triggerZones == null ? Set.of(Zone.BOARD) : Set.copyOf(triggerZones);
+        }
+    }
 
-    public record ModifierSpec(String stat, int value, Duration duration){}
+    /**
+     * Cost to activate an ability (mirrors MTG Forge's Cost$).
+     */
+    public record CostSpec(
+            int resources,
+            boolean exhaust,
+            String sacrifice
+    ) {}
 
-    public record LevelUpSpec(String event, int threshold, String leveledFormId){}
+    /**
+     * Activated ability (mirrors MTG Forge's A:AB$ ...).
+     */
+    public record ActivatedAbilitySpec(
+            CostSpec cost,
+            Set<Zone> activationZones,
+            String description,
+            EffectSpec execute
+    ) {
+        public ActivatedAbilitySpec {
+            activationZones = activationZones == null ? Set.of(Zone.BOARD) : Set.copyOf(activationZones);
+        }
+    }
 
-    public record ActivatedAbilitySpec(int cost, boolean requiresExhaust, String targetFilter, EffectSpec effect){}
+    /**
+     * Static stat modifier (used by Upgrades and continuous effects).
+     */
+    public record ModifierSpec(String stat, int value, Duration duration) {}
+
+    /**
+     * Shared champion level-up progress trigger and target form.
+     */
+    public record LevelUpSpec(
+            String mode,
+            Zone origin,
+            Zone destination,
+            String validCard,
+            int threshold,
+            String leveledFormId
+    ) {}
 }
