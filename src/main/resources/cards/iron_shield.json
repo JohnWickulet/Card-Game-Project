@@ -1,0 +1,20 @@
+{
+  "id": "iron_shield",
+  "name": "Iron Shield",
+  "cardType": "EVENT",
+  "cost": 2,
+  "aspects": ["GREEN"],
+  "collectible": true,
+  "image": "images/iron_shield.png",
+  "text": "Target friendly unit gets +3 Health until end of round.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "effects": [
+    {
+      "api": "BUFF",
+      "validTarget": "UNIT.YOU_CTRL",
+      "stat": "HEALTH",
+      "amount": 3,
+      "duration": "END_OF_ROUND"
+    }
+  ]
+}

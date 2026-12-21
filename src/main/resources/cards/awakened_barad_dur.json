@@ -1,0 +1,28 @@
+{
+  "id": "awakened_barad_dur",
+  "name": "Awakened Barad-Dur",
+  "cardType": "CHAMPION",
+  "cost": 7,
+  "aspects": ["BLACK"],
+  "collectible": false,
+  "image": "images/awakened_barad_dur.png",
+  "text": "Guard.\nRound Start: Deal 2 damage to each opposing player.",
+  "power": 5,
+  "health": 15,
+  "keywords": ["GUARD"],
+  "triggers": [
+    {
+      "mode": "PHASE",
+      "phase": "ROUND_START",
+      "triggerZones": ["BOARD"],
+      "description": "Round Start: Deal 2 damage to each opposing player.",
+      "execute": {
+        "api": "DEAL_DAMAGE",
+        "defined": "ALL_OPPONENTS",
+        "amount": 2
+      }
+    }
+  ],
+  "activatedAbilities": [],
+  "levelUp": null
+}

@@ -1,0 +1,15 @@
+{
+  "id": "vanguard_knight",
+  "name": "Vanguard Knight",
+  "cardType": "UNIT",
+  "cost": 4,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/vanguard_knight.png",
+  "text": "Guard.",
+  "power": 4,
+  "health": 5,
+  "keywords": ["GUARD"],
+  "triggers": [],
+  "activatedAbilities": []
+}

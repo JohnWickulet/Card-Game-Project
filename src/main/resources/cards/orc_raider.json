@@ -1,0 +1,29 @@
+{
+  "id": "orc_raider",
+  "name": "Orc Raider",
+  "cardType": "UNIT",
+  "cost": 3,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/orc_raider.png",
+  "text": "When Orc Raider enters the board, deal 1 damage to each opposing player.",
+  "power": 4,
+  "health": 3,
+  "keywords": [],
+  "triggers": [
+    {
+      "mode": "CHANGES_ZONE",
+      "origin": "HAND",
+      "destination": "BOARD",
+      "validCard": "Card.Self",
+      "triggerZones": ["BOARD"],
+      "description": "When Orc Raider enters the board, deal 1 damage to each opposing player.",
+      "execute": {
+        "api": "DEAL_DAMAGE",
+        "defined": "ALL_OPPONENTS",
+        "amount": 1
+      }
+    }
+  ],
+  "activatedAbilities": []
+}

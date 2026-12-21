@@ -1,0 +1,24 @@
+{
+  "id": "obsidian_spire",
+  "name": "Obsidian Spire",
+  "cardType": "ARTIFACT",
+  "cost": 4,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/obsidian_spire.png",
+  "text": "Round Start: Deal 1 damage to each opposing player.",
+  "triggers": [
+    {
+      "mode": "PHASE",
+      "phase": "ROUND_START",
+      "triggerZones": ["BOARD"],
+      "description": "Round Start: Deal 1 damage to each opposing player.",
+      "execute": {
+        "api": "DEAL_DAMAGE",
+        "defined": "ALL_OPPONENTS",
+        "amount": 1
+      }
+    }
+  ],
+  "activatedAbilities": []
+}

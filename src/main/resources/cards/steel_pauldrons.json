@@ -1,0 +1,24 @@
+{
+  "id": "steel_pauldrons",
+  "name": "Steel Pauldrons",
+  "cardType": "UPGRADE",
+  "cost": 2,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/steel_pauldrons.png",
+  "text": "Attach to a friendly unit. Attached unit gets +2 Power and +1 Health.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "modifiers": [
+    {
+      "stat": "POWER",
+      "value": 2,
+      "duration": "WHILE_ATTACHED"
+    },
+    {
+      "stat": "HEALTH",
+      "value": 1,
+      "duration": "WHILE_ATTACHED"
+    }
+  ],
+  "grantedTriggers": []
+}

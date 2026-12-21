@@ -1,0 +1,46 @@
+{
+  "id": "barad_dur",
+  "name": "Barad-Dur",
+  "cardType": "CHAMPION",
+  "cost": 7,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/barad_dur.png",
+  "text": "Round End: Sacrifice another friendly unit. If you do, heal Barad-Dur and your player for 3.\nLevel Up: 19 units have died.",
+  "power": 0,
+  "health": 12,
+  "keywords": [],
+  "triggers": [
+    {
+      "mode": "PHASE",
+      "phase": "ROUND_END",
+      "triggerZones": ["BOARD"],
+      "description": "Round End: Sacrifice another friendly unit. If you do, heal Barad-Dur and your player for 3.",
+      "execute": {
+        "api": "SACRIFICE",
+        "defined": "YOU",
+        "validTarget": "UNIT.OTHER+YOU_CTRL",
+        "amount": 1,
+        "onSuccess": {
+          "api": "HEAL",
+          "defined": "SELF",
+          "amount": 3,
+          "subAbility": {
+            "api": "HEAL",
+            "defined": "YOU",
+            "amount": 3
+          }
+        }
+      }
+    }
+  ],
+  "activatedAbilities": [],
+  "levelUp": {
+    "mode": "CHANGES_ZONE",
+    "origin": "BOARD",
+    "destination": "DISCARD",
+    "validCard": "UNIT",
+    "threshold": 19,
+    "leveledFormId": "sauron"
+  }
+}

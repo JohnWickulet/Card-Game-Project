@@ -1,0 +1,15 @@
+{
+  "id": "gondor_soldier",
+  "name": "Gondor Soldier",
+  "cardType": "UNIT",
+  "cost": 3,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/gondor_soldier.png",
+  "text": "A steadfast frontline defender.",
+  "power": 3,
+  "health": 3,
+  "keywords": [],
+  "triggers": [],
+  "activatedAbilities": []
+}

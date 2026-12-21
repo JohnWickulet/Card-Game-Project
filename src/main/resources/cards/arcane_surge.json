@@ -1,0 +1,18 @@
+{
+  "id": "arcane_surge",
+  "name": "Arcane Surge",
+  "cardType": "EVENT",
+  "cost": 2,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/arcane_surge.png",
+  "text": "Deal 3 damage to target unit.",
+  "targetFilter": "UNIT.ANY",
+  "effects": [
+    {
+      "api": "DEAL_DAMAGE",
+      "validTarget": "UNIT.ANY",
+      "amount": 3
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "field_medic",
+  "name": "Field Medic",
+  "cardType": "UNIT",
+  "cost": 3,
+  "aspects": ["GREEN"],
+  "collectible": true,
+  "image": "images/field_medic.png",
+  "text": "Action (1, Exhaust): Heal 2 damage from target friendly unit.",
+  "power": 2,
+  "health": 4,
+  "keywords": [],
+  "triggers": [],
+  "activatedAbilities": [
+    {
+      "cost": {
+        "resources": 1,
+        "exhaust": true
+      },
+      "activationZones": ["BOARD"],
+      "description": "Heal 2 damage from target friendly unit.",
+      "execute": {
+        "api": "HEAL",
+        "validTarget": "UNIT.YOU_CTRL",
+        "amount": 2
+      }
+    }
+  ]
+}
