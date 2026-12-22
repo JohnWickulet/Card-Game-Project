@@ -11,7 +11,7 @@ public class CardSpecs {
 
     public enum CardType { UNIT, CHAMPION, UPGRADE, ARTIFACT, EVENT }
 
-    public enum Aspect { RED, GREEN, BLUE, BLACK }
+    public enum Aspect { RED, GREEN, BLUE, BLACK, WHITE }
 
     public enum Duration { END_OF_TURN, END_OF_ROUND, PERMANENT, WHILE_ATTACHED }
 
