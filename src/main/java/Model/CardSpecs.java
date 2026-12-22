@@ -1,4 +1,4 @@
-package common;
+package Model;
 
 import java.util.Set;
 

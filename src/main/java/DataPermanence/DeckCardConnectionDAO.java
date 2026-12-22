@@ -1,13 +1,12 @@
 package DataPermanence;
 
-import common.DeckCardConnection;
+import Model.DeckCardConnection;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.logging.Level;
-import java.util.ArrayList;
 import java.util.List;
 
 public class DeckCardConnectionDAO extends AbstractDAO<DeckCardConnection> {

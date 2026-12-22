@@ -1,4 +1,4 @@
-package common;
+package Model;
 
 import DataPermanence.DeckCardConnectionDAO;
 import java.io.IOException;

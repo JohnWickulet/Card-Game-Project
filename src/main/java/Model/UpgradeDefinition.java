@@ -1,6 +1,6 @@
-package common;
+package Model;
 
-import common.CardSpecs.*;
+import Model.CardSpecs.*;
 import java.util.List;
 
 public class UpgradeDefinition extends CardDefinition {

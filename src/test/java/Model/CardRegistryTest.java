@@ -1,11 +1,11 @@
-package common;
+package Model;
 
-import common.CardSpecs.Aspect;
-import common.CardSpecs.CardType;
-import common.CardSpecs.Duration;
-import common.CardSpecs.EffectSpec;
-import common.CardSpecs.TriggerSpec;
-import common.CardSpecs.Zone;
+import Model.CardSpecs.Aspect;
+import Model.CardSpecs.CardType;
+import Model.CardSpecs.Duration;
+import Model.CardSpecs.EffectSpec;
+import Model.CardSpecs.TriggerSpec;
+import Model.CardSpecs.Zone;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

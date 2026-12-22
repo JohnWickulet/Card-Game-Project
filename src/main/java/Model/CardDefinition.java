@@ -1,8 +1,8 @@
-package common;
+package Model;
 
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
-import common.CardSpecs.*;
+import Model.CardSpecs.*;
 
 import java.util.Set;
 

@@ -1,8 +1,8 @@
-package common;
+package Model;
 
 import java.util.List;
 import java.util.Set;
-import common.CardSpecs.*;
+import Model.CardSpecs.*;
 
 public class UnitDefinition extends CardDefinition{
     private int power;

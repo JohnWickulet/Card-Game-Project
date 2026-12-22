@@ -1,4 +1,4 @@
-package common;
+package Model;
 
 public class DeckCardConnection {
     private int deck_id;
