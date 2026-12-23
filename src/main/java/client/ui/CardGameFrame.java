@@ -1,0 +1,139 @@
+package client.ui;
+
+import Model.CardRegistry;
+import client.api.DirectDbGameBackend;
+import client.api.GameClientBackend;
+import client.api.PlayerProfile;
+import common.DeckValidator;
+import server.db.DatabaseManager;
+import client.api.DeckData;
+
+import javax.swing.*;
+import java.awt.*;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.nio.file.Path;
+
+public class CardGameFrame extends JFrame {
+
+    public static final String SCREEN_LOGIN       = "LOGIN";
+    public static final String SCREEN_MAIN_MENU   = "MAIN_MENU";
+    public static final String SCREEN_DECKBUILDER = "DECKBUILDER";
+
+    private final CardRegistry registry;
+    private final DeckValidator validator;
+    private final GameClientBackend backend;
+
+    private final CardLayout cardLayout = new CardLayout();
+    private final JPanel screenContainer = new JPanel(cardLayout);
+
+    private JPanel mainMenuHolder;
+    private JPanel deckbuilderHolder;
+
+    public CardGameFrame(CardRegistry registry, DeckValidator validator, GameClientBackend backend) {
+        super("Digital Collectible Card Game");
+        this.registry = registry;
+        this.validator = validator;
+        this.backend = backend;
+
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setSize(1280, 780);
+        setMinimumSize(new Dimension(1024, 680));
+        setLocationRelativeTo(null);
+
+        screenContainer.setBackground(UiTheme.BG_DARK);
+
+        // Screen 1: Login / Register
+        LoginPanel loginPanel = new LoginPanel(backend, this::onLoggedIn);
+        screenContainer.add(loginPanel, SCREEN_LOGIN);
+
+        // Screen 2 & 3 holders (populated after login so they always reflect the logged-in user)
+        mainMenuHolder = new JPanel(new BorderLayout());
+        mainMenuHolder.setBackground(UiTheme.BG_DARK);
+        screenContainer.add(mainMenuHolder, SCREEN_MAIN_MENU);
+
+        deckbuilderHolder = new JPanel(new BorderLayout());
+        deckbuilderHolder.setBackground(UiTheme.BG_DARK);
+        screenContainer.add(deckbuilderHolder, SCREEN_DECKBUILDER);
+
+        setContentPane(screenContainer);
+        showScreen(SCREEN_LOGIN);
+    }
+
+    private void onLoggedIn(PlayerProfile profile) {
+        showMainMenu();
+    }
+
+    public void showMainMenu() {
+        showMainMenu(MainMenuPanel.TAB_HOME);
+    }
+
+    public void showMainMenu(String initialTab) {
+        mainMenuHolder.removeAll();
+        MainMenuPanel menu = new MainMenuPanel(
+                backend,
+                registry,
+                this::showDeckbuilder,           // clicking a deck card edits it!
+                () -> showDeckbuilder(null),     // clicking "+ New Deck" opens empty builder
+                this::logout
+        );
+        menu.showTab(initialTab);
+        mainMenuHolder.add(menu, BorderLayout.CENTER);
+        mainMenuHolder.revalidate();
+        mainMenuHolder.repaint();
+        showScreen(SCREEN_MAIN_MENU);
+    }
+
+    public void showDeckbuilder(DeckData deckToEdit) {
+        deckbuilderHolder.removeAll();
+        DeckbuilderPanel builder = new DeckbuilderPanel(
+                registry,
+                validator,
+                backend,
+                () -> showMainMenu(MainMenuPanel.TAB_DECKS) // Back button returns straight to Decks tab!
+        );
+        builder.loadDeck(deckToEdit);
+        deckbuilderHolder.add(builder, BorderLayout.CENTER);
+        deckbuilderHolder.revalidate();
+        deckbuilderHolder.repaint();
+        showScreen(SCREEN_DECKBUILDER);
+    }
+
+    public void logout() {
+        backend.logout();
+        mainMenuHolder.removeAll();
+        deckbuilderHolder.removeAll();
+        showScreen(SCREEN_LOGIN);
+    }
+
+    private void showScreen(String screenName) {
+        cardLayout.show(screenContainer, screenName);
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            try {
+                CardRegistry registry = new CardRegistry();
+                registry.loadFromDirectory(Path.of("src/main/resources/cards"));
+
+                // Use 12 while testing with the 10 starter cards; switch to `new DeckValidator(registry)` later
+                DeckValidator validator = new DeckValidator(registry, 12, 3, 2);
+
+                DatabaseManager db = DatabaseManager.initializeAndMigrate();
+                GameClientBackend backend = new DirectDbGameBackend(db, validator);
+
+                CardGameFrame frame = new CardGameFrame(registry, validator, backend);
+                frame.addWindowListener(new WindowAdapter() {
+                    @Override
+                    public void windowClosing(WindowEvent e) {
+                        db.close();
+                    }
+                });
+                frame.setVisible(true);
+            } catch (Exception e) {
+                e.printStackTrace();
+                JOptionPane.showMessageDialog(null, "Startup failed: " + e.getMessage());
+            }
+        });
+    }
+}
