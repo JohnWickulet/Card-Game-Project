@@ -2,9 +2,12 @@ package Model;
 
 import CustomExceptions.InsufficientManaException;
 
-import javax.smartcardio.Card;
 import java.util.List;
 import java.util.ArrayList;
+import Model.CardSpecs.Zone;
+
+import static Model.CardSpecs.Zone.DISCARD;
+import static Model.CardSpecs.Zone.EXILE;
 
 public class PlayerInstance {
     public DeckInstance deck;
@@ -55,7 +58,6 @@ public class PlayerInstance {
     }
 
     public void useResources(int count) { // only called when we know the count is smaller or equal to current available resources
-        curResources -= count;
         for (ResourceInstance resource : resources)
         {
             if (count == 0) break;
@@ -88,5 +90,103 @@ public class PlayerInstance {
 
         if (deck.isEmpty())
             hp = 0;
+    }
+
+    public void discardPermanent(CardInstance card) {
+        if (card == null || card.getZone() == null) {
+            throw new IllegalArgumentException("Card and its zone cannot be null");
+        }
+
+        switch (card.getZone()) {
+            case RESOURCE:
+                if (card instanceof ResourceInstance resource) {
+                    if (!resources.remove(resource)) {
+                        throw new IllegalStateException("Resource not found in owner's resources");
+                    }
+                    totalResources--;
+                    if (!resource.isTapped) {
+                        curResources--;
+                    }
+                    discard.add(resource.getDefinition());
+                    resource.setZone(DISCARD);
+                } else {
+                    throw new IllegalArgumentException("Card in RESOURCE zone is not a ResourceInstance");
+                }
+                break;
+
+            case BOARD:
+                if (!board.remove(card)) {
+                    throw new IllegalStateException("Card not found on owner's board");
+                }
+                discard.add(card.getDefinition());
+                card.setZone(DISCARD);
+                break;
+
+            default:
+                throw new IllegalArgumentException("Cannot discard permanent from zone: " + card.getZone());
+        }
+    }
+
+    public boolean discardCard(CardDefinition card) {
+        if (hand.remove(card)) {
+            discard.add(card);
+            return true;
+        }
+
+        return false;
+    }
+
+    public void exilePermanent(CardInstance card) {
+        if (card == null || card.getZone() == null) {
+            throw new IllegalArgumentException("Card and its zone cannot be null");
+        }
+
+        switch (card.getZone()) {
+            case RESOURCE:
+                if (card instanceof ResourceInstance resource) {
+                    if (!resources.remove(resource)) {
+                        throw new IllegalStateException("Resource not found in owner's resources");
+                    }
+                    totalResources--;
+                    if (!resource.isTapped) {
+                        curResources--;
+                    }
+                    exile.add(resource.getDefinition());
+                    resource.setZone(EXILE);
+                } else {
+                    throw new IllegalArgumentException("Card in RESOURCE zone is not a ResourceInstance");
+                }
+                break;
+
+            case BOARD:
+                if (!board.remove(card)) {
+                    throw new IllegalStateException("Card not found on owner's board");
+                }
+                exile.add(card.getDefinition());
+                card.setZone(EXILE);
+                break;
+
+            default:
+                throw new IllegalArgumentException("Cannot exile permanent from zone: " + card.getZone());
+        }
+    }
+
+    public boolean exileCard(CardDefinition card, Zone zone) {
+        switch (zone) {
+            case HAND:
+                if (hand.remove(card)) {
+                    exile.add(card);
+                    return true;
+                }
+                break;
+
+            case DISCARD:
+                if (discard.remove(card)) {
+                    exile.add(card);
+                    return true;
+                }
+        }
+
+        return false;
     }
 }

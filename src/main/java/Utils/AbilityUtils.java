@@ -1,12 +1,13 @@
 package Utils;
 
 import MatchManagement.MatchManager;
-import Model.CardInstance;
+import Model.*;
 import Model.CardSpecs.*;
-import Model.PlayerInstance;
-import Model.UnitInstance;
 
 import java.util.List;
+
+import static Model.CardSpecs.Zone.DISCARD;
+import static Model.CardSpecs.Zone.HAND;
 
 public class AbilityUtils {
 
@@ -50,7 +51,92 @@ public class AbilityUtils {
                         ((PlayerInstance) target).millCards(effect.amount());
                     break;
 
-                case "BUFF": // creates a buff class handled by the match
+                case "BUFF": // creates a modifier class handled by the match; can only be applied to units
+                    for (Object target : targets)
+                        match.addModifier(effect.duration(), new Modifier(("HEALTH".equals(effect.stat())) ? effect.amount() : 0, ("POWER".equals(effect.stat())) ? effect.amount() : 0, (UnitInstance) target));
+                    break;
+
+                case "DEBUFF": // creates a modifier class handled by the match; can only be applied to units
+                    for (Object target : targets)
+                        match.addModifier(effect.duration(), new Modifier(("HEALTH".equals(effect.stat())) ? -effect.amount() : 0, ("POWER".equals(effect.stat())) ? -effect.amount() : 0, (UnitInstance) target));
+                    break;
+
+                case "TAP": // can only be applied to permanents
+                    for (Object target : targets)
+                        ((PermanentInstance) target).tap();
+                    break;
+
+                case "UNTAP":  // can only be applied to permanents
+                    for (Object target : targets)
+                        ((PermanentInstance) target).untap();
+                    break;
+
+                case "DESTROY": // can only be applied to permanents
+                    for (Object target : targets) {
+                        ((PermanentInstance) target).discardCard();
+                    }
+                    break;
+
+                case "DISCARD":
+                    isSuccessful = false;
+                    for (Object target : targets) {
+                        if (target instanceof PlayerInstance player) {
+                            List<CardDefinition> chosen = match.chooseCardsFromHand(player, effect, origin);
+                            if (chosen != null)
+                                for (CardDefinition card : chosen)
+                                    if (player.discardCard(card))
+                                        isSuccessful = true;
+                        }
+                    }
+                    break;
+
+                case "EXILE":
+                    Object first = targets.getFirst();
+                    if (first instanceof CardInstance) {
+                        for (Object target : targets) {
+                            ((CardInstance) target).exileCard();
+                        }
+                    } else if (first instanceof PlayerInstance) {
+                        isSuccessful = false;
+                        String filter = effect.validTarget();
+                        if (filter == null) {
+                            throw new IllegalArgumentException("EXILE on player requires a validTarget starting with HAND or DISCARD");
+                        }
+                        if (filter.startsWith("HAND")) {
+                            for (Object target : targets) {
+                                PlayerInstance player = (PlayerInstance) target;
+                                List<CardDefinition> chosen = match.chooseCardsFromHand(player, effect, origin);
+                                if (chosen != null) {
+                                    for (CardDefinition card : chosen) {
+                                        if (player.exileCard(card, HAND)) {
+                                            isSuccessful = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (filter.startsWith("DISCARD")) {
+                            for (Object target : targets) {
+                                PlayerInstance player = (PlayerInstance) target;
+                                List<CardDefinition> chosen = match.chooseCardsFromDiscard(player, effect, origin);
+                                if (chosen != null) {
+                                    for (CardDefinition card : chosen) {
+                                        if (player.exileCard(card, DISCARD)) {
+                                            isSuccessful = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            throw new UnsupportedOperationException("Unsupported EXILE zone filter: " + filter);
+                        }
+                    } else {
+                        throw new IllegalArgumentException("Unsupported EXILE target type: " + first.getClass().getSimpleName());
+                    }
+                    break;
+
+
+                default:
+                    throw new UnsupportedOperationException("Invalid Op: " + effect.api());
             }
         }
 
