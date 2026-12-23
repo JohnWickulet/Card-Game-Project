@@ -43,7 +43,7 @@ class CardRegistryTest {
         assertEquals(Zone.DISCARD, baradDur.getLevelUp().destination());
         assertEquals("UNIT", baradDur.getLevelUp().validCard());
         assertEquals(19, baradDur.getLevelUp().threshold());
-        assertEquals("awakened_barad_dur", baradDur.getLevelUp().leveledFormId());
+        assertEquals("sauron", baradDur.getLevelUp().leveledFormId());
 
         assertEquals(1, baradDur.getTriggers().size());
         TriggerSpec roundEnd = baradDur.getTriggers().getFirst();
@@ -69,11 +69,11 @@ class CardRegistryTest {
         assertEquals(3, healPlayer.amount());
 
         // Non-collectible leveled form
-        ChampionDefinition awakened = assertInstanceOf(ChampionDefinition.class, registry.get("awakened_barad_dur"));
-        assertFalse(awakened.isCollectible());
-        assertEquals(5, awakened.getPower());
-        assertEquals(15, awakened.getHealth());
-        assertNull(awakened.getLevelUp());
+        ChampionDefinition sauron = assertInstanceOf(ChampionDefinition.class, registry.get("sauron"));
+        assertFalse(sauron.isCollectible());
+        assertEquals(5, sauron.getPower());
+        assertEquals(15, sauron.getHealth());
+        assertNull(sauron.getLevelUp());
 
         // Unit with Forge-style ETB ChangesZone trigger
         UnitDefinition orc = assertInstanceOf(UnitDefinition.class, registry.get("orc_raider"));

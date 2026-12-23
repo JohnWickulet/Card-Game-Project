@@ -1,113 +1,75 @@
 package DataPermanence;
-import java.sql.*;
+
+import server.db.DatabaseManager;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * The class in charge of setting up the database connection
+ * Provides pooled PostgreSQL connections backed by DatabaseManager
+ * (reads environment variables or ".env", uses HikariCP, and runs Flyway migrations).
  */
-public class ConnectionFactory
-{
-    /**
-     * The logger for the connection
-     */
+public class ConnectionFactory {
+
     private static final Logger LOGGER = Logger.getLogger(ConnectionFactory.class.getName());
-    /**
-     * The driver for postgresql
-     */
-    private static final String DRIVER = "org.postgresql.Driver";
-    /**
-     * The url of the database
-     */
-    private static final String DB_URL = System.getenv("DB_URL");
-    /**
-     * The name of the user
-     */
-    private static final String USER = System.getenv("DB_USER");
-    /**
-     * The very original password
-     */
-    private static final String PASS = System.getenv("DB_PASSWORD");
+    private static volatile DatabaseManager databaseManager;
 
-    /**
-     * The singleton instance of the class
-     */
-    private static ConnectionFactory singleInstance = new ConnectionFactory();
+    private ConnectionFactory() {}
 
-    /**
-     * The default constructor
-     */
-    private ConnectionFactory()
-    {
-        try {
-            Class.forName(DRIVER);
-        } catch (ClassNotFoundException e) {
-            System.out.println("Driver not found");
+    private static DatabaseManager getDatabaseManager() {
+        if (databaseManager == null) {
+            synchronized (ConnectionFactory.class) {
+                if (databaseManager == null) {
+                    databaseManager = DatabaseManager.initializeAndMigrate();
+                }
+            }
         }
+        return databaseManager;
     }
 
-    /**
-     * The method which establishes a connection
-     * @return the connection
-     */
-    private Connection createConnection()
-    {
-        Connection connection;
-
+    public static Connection getConnection() {
         try {
-            connection = DriverManager.getConnection(DB_URL, USER, PASS);
+            return getDatabaseManager().getConnection();
         } catch (SQLException e) {
-            System.out.println("Database not found");
-            connection = null;
+            LOGGER.log(Level.SEVERE, "Failed to obtain PostgreSQL connection", e);
+            return null;
         }
-
-        return connection;
     }
 
-    /**
-     * The method which returns the connection
-     * @return the connection
-     */
-    public static Connection getConnection()
-    {
-        return singleInstance.createConnection();
-    }
-
-    /**
-     * The method which closes the connection
-     * @param connection the connection
-     */
-    public static void close(Connection connection)
-    {
+    public static void close(Connection connection) {
+        if (connection == null) {
+            return;
+        }
         try {
             connection.close();
         } catch (SQLException e) {
-            System.out.println("Couldn't close connection");
+            LOGGER.log(Level.WARNING, "Couldn't close connection", e);
         }
     }
 
-    /**
-     * The method which closes a statement
-     * @param statement a statement
-     */
-    public static void close(Statement statement)
-    {
+    public static void close(Statement statement) {
+        if (statement == null) {
+            return;
+        }
         try {
             statement.close();
         } catch (SQLException e) {
-            System.out.println("Couldn't close statement");
+            LOGGER.log(Level.WARNING, "Couldn't close statement", e);
         }
     }
 
-    /**
-     * The method which closes a result set
-     * @param resultSet the result set
-     */
-    public static void close(ResultSet resultSet)
-    {
+    public static void close(ResultSet resultSet) {
+        if (resultSet == null) {
+            return;
+        }
         try {
             resultSet.close();
         } catch (SQLException e) {
-            System.out.println("Couldn't close result set");
+            LOGGER.log(Level.WARNING, "Couldn't close result set", e);
         }
     }
 }

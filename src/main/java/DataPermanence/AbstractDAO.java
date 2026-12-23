@@ -39,6 +39,8 @@ public class AbstractDAO<T>
 
     protected String getTableName() { return type.getSimpleName(); }
 
+    protected String getIdColumnName() { return "id"; }
+
     /**
      * The method which creates a select query based on a given field
      * @param field the column after which the select is performed
@@ -93,7 +95,7 @@ public class AbstractDAO<T>
             int countCpy = count;
 
             for (Field field : type.getDeclaredFields())
-                if (!field.getName().equals("id")) {
+                if (!field.getName().equals(getIdColumnName())) {
                     sb.append(field.getName());
                     countCpy--;
                     if (countCpy > 0) sb.append(", ");
@@ -102,7 +104,7 @@ public class AbstractDAO<T>
             sb.append(") values (");
 
             for (Field field : type.getDeclaredFields())
-                if (!field.getName().equals("id")) {
+                if (!field.getName().equals(getIdColumnName())) {
                     String fieldName = field.getName();
                     PropertyDescriptor propertyDescriptor = new PropertyDescriptor(fieldName, type);
                     Method method = propertyDescriptor.getReadMethod();
@@ -146,7 +148,7 @@ public class AbstractDAO<T>
             count--;
 
             for (Field field : type.getDeclaredFields())
-                if (!field.getName().equals("id")) {
+                if (!field.getName().equals(getIdColumnName())) {
                     String fieldName = field.getName();
                     PropertyDescriptor propertyDescriptor = new PropertyDescriptor(fieldName, type);
                     Method method = propertyDescriptor.getReadMethod();
@@ -167,7 +169,7 @@ public class AbstractDAO<T>
             sb.append(" WHERE ");
 
             for (Field field : type.getDeclaredFields())
-                if (field.getName().equals("id")) {
+                if (field.getName().equals(getIdColumnName())) {
                     String fieldName = field.getName();
                     PropertyDescriptor propertyDescriptor = new PropertyDescriptor(fieldName, type);
                     Method method = propertyDescriptor.getReadMethod();
@@ -242,14 +244,15 @@ public class AbstractDAO<T>
         Connection connection = null;
         PreparedStatement statement = null;
         ResultSet resultSet = null;
-        String query = createSelectQuery("id");
+        String query = createSelectQuery(getIdColumnName());
         try {
             connection = ConnectionFactory.getConnection();
             statement = connection.prepareStatement(query);
             statement.setInt(1, id);
             resultSet = statement.executeQuery();
 
-            return createObjects(resultSet).get(0);
+            List<T> results = createObjects(resultSet);
+            return results.isEmpty() ? null : results.get(0);
         } catch (SQLException e) {
             LOGGER.log(Level.WARNING, type.getName() + "DAO:findById " + e.getMessage());
         } finally {
@@ -349,7 +352,7 @@ public class AbstractDAO<T>
     public int deleteById(int id) {
         Connection connection = null;
         PreparedStatement statement = null;
-        String query = createDeleteQuery("id");
+        String query = createDeleteQuery(getIdColumnName());
 
         try {
             connection = ConnectionFactory.getConnection();
