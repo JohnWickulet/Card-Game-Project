@@ -15,7 +15,7 @@ public class CardSpecs {
 
     public enum Duration { END_OF_TURN, END_OF_ROUND, PERMANENT, WHILE_ATTACHED }
 
-    public enum Zone { DECK, HAND, BOARD, RESOURCE, DISCARD }
+    public enum Zone { DECK, HAND, BOARD, RESOURCE, DISCARD, EXILE }
 
     /**
      * Atomic ability/effect node (mirrors MTG Forge's AbilityFactory DB$ entries).

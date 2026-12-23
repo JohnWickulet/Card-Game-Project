@@ -26,9 +26,6 @@ public class DeckInstance {
             for (int i = 0; i < con.getQuantity(); i++)
                 cards.add(card);
         }
-
-        // Shuffle deck for actual use in-game
-        Collections.shuffle(cards);
     }
 
     // Add element to the end
@@ -38,8 +35,13 @@ public class DeckInstance {
     }
 
     // Remove top of deck
-    public CardDefinition removeCard() throws NoSuchElementException
+    public CardDefinition removeTop() throws NoSuchElementException
     {
         return cards.removeFirst();
+    }
+
+    // Shuffle deck for actual use in-game
+    public void shuffleDeck() {
+        Collections.shuffle(cards);
     }
 }
