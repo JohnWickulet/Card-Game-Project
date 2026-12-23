@@ -14,8 +14,8 @@ public class PlayerInstance {
     public List<CardDefinition> hand;
     public List<CardInstance> board;
     public List<ResourceInstance> resources;
-    public List<CardInstance> discard;
-    public List<CardInstance> exile;
+    public List<CardDefinition> discard;
+    public List<CardDefinition> exile;
 
     public PlayerInstance(DeckInstance deck)
     {
@@ -48,13 +48,14 @@ public class PlayerInstance {
 
     public void resourceCard(CardDefinition card) {
         hand.remove(card);
-        ResourceInstance newResource = new ResourceInstance(card);
+        ResourceInstance newResource = new ResourceInstance(card, this);
         resources.add(newResource);
         totalResources++;
         curResources++;
     }
 
     public void useResources(int count) { // only called when we know the count is smaller or equal to current available resources
+        curResources -= count;
         for (ResourceInstance resource : resources)
         {
             if (count == 0) break;
@@ -67,15 +68,25 @@ public class PlayerInstance {
     }
 
     public void playCard(CardDefinition card) throws InsufficientManaException {
-        hand.remove(card);
-
         // First, check for cost constraints
         int neededCost = card.getCost();
         if (neededCost > curResources)
             throw new InsufficientManaException(card.getId());
 
+        hand.remove(card);
         useResources(neededCost);
 
         // After paying, instantiate the card
+    }
+
+    public void millCards(int count) {
+        for (int i = 0; i < count; i++)
+            if (deck.isEmpty())
+                break;
+            else
+                discard.add(deck.removeTop());
+
+        if (deck.isEmpty())
+            hp = 0;
     }
 }

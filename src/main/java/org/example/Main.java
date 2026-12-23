@@ -9,39 +9,14 @@ import java.util.NoSuchElementException;
 
 public class Main {
     static void main() {
-        Path cardsDir = Path.of("src/main/resources/cards");
-        CardRegistry registry = new CardRegistry();
-
         try {
-            registry.loadFromDirectory(cardsDir);
-            System.out.println("Loaded and validated all cards successfully.");
-        } catch (IllegalStateException | IOException e) {
-            System.out.println("Validation error: " + e.getMessage());
-        }
-
-        UnitDefinition medic = new UnitDefinition();
-
-        try {
-            medic = (UnitDefinition) registry.get("field_medic");
-        } catch (NoSuchElementException e) {
-            System.out.println("Get Unit error: " + e.getMessage());
-        }
-
-        System.out.println("HP: " + medic.getHealth() + " ATK: " + medic.getPower());
-
-        DeckCardConnectionDAO deckDAO = new DeckCardConnectionDAO();
-        List<DeckCardConnection> deckCardConnections = deckDAO.findAll();
-
-        System.out.println("All connections:");
-        for (DeckCardConnection deck : deckCardConnections) {
-            System.out.println("Deck ID: " + deck.getDeck_id() + " Card ID: " + deck.getCard_id() + " Quantity: " + deck.getQuantity());
-        }
-
-        List<DeckCardConnection> myDeckCon = deckDAO.findByDeckId(1);
-
-        System.out.println("Connections for deck 1");
-        for (DeckCardConnection deck : myDeckCon) {
-            System.out.println("Deck ID: " + deck.getDeck_id() + " Card ID: " + deck.getCard_id() + " Quantity: " + deck.getQuantity());
+            DeckInstance deck = new DeckInstance(2);
+            deck.shuffleDeck();
+            List<CardDefinition> cards = deck.getCards();
+            for (CardDefinition card : cards)
+                System.out.println(card.getId());
+        } catch (IOException e) {
+            System.out.println("Bag pl");
         }
     }
 }

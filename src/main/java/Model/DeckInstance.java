@@ -44,4 +44,8 @@ public class DeckInstance {
     public void shuffleDeck() {
         Collections.shuffle(cards);
     }
+
+    public List<CardDefinition> getCards() { return cards; }
+
+    public boolean isEmpty() { return cards.isEmpty(); }
 }
