@@ -28,7 +28,7 @@ public class EchoServer extends AbstractServer implements MatchTransport
    */
   final public static int DEFAULT_PORT = 5555;
 
-  private boolean isClosed = true;
+  private volatile boolean isClosed = true;
 
   private final ConcurrentHashMap<String, ConnectionToClient> clientsByName = new ConcurrentHashMap<>();
 
@@ -106,6 +106,19 @@ public class EchoServer extends AbstractServer implements MatchTransport
       }
       if (actualMsg.equalsIgnoreCase("#unready")) {
           manager.submitEvent(new MatchEvent.SetReady(sender, false));
+          return;
+      }
+
+      if (actualMsg.trim().equalsIgnoreCase("#target")) {
+          manager.submitTargetChoice(sender, "");
+          return;
+      }
+      if (actualMsg.startsWith("#target ")) {
+          manager.submitTargetChoice(sender, actualMsg.substring(8));
+          return;
+      }
+      if (actualMsg.trim().equalsIgnoreCase("#skip")) {
+          manager.submitTargetChoice(sender, "skip");
           return;
       }
 
@@ -193,6 +206,11 @@ public class EchoServer extends AbstractServer implements MatchTransport
         }
     }
 
+    @Override
+    public void sendToAllClients(Object msg) {
+        sendToAll(msg);
+    }
+
     private void sendSafely(ConnectionToClient client, Object msg) {
         synchronized (client) {
             try {
@@ -240,26 +258,27 @@ public class EchoServer extends AbstractServer implements MatchTransport
     console.accept();
   }
 
-  @Override
-  synchronized protected void clientDisconnected(ConnectionToClient client) {
-      Object stored = client.getInfo("username");
-      if (stored instanceof String name && clientsByName.remove(name.toLowerCase(), client)) {
-          System.out.println("User " + name + " disconnected");
-          this.sendToAll(name + " left.");
-          manager.submitEvent(new MatchEvent.PlayerLeft(name));
-      }
+    @Override
+    synchronized protected void clientDisconnected(ConnectionToClient client) {
+        Object stored = client.getInfo("username");
+        if (stored instanceof String name && clientsByName.remove(name.toLowerCase(), client)) {
+            System.out.println("User " + name + " disconnected");
+            this.sendToAll(name + " left.");
+            manager.cancelPendingTarget(name);
+            manager.submitEvent(new MatchEvent.PlayerLeft(name));
+        }
+    }
 
-  }
-
-  @Override
-  synchronized protected void clientException(ConnectionToClient client, Throwable exception) {
-      Object stored = client.getInfo("username");
-      if (stored instanceof String name && clientsByName.remove(name.toLowerCase(), client)) {
-          System.out.println("User " + name + " disconnected");
-          this.sendToAll(name + " left.");
-          manager.submitEvent(new MatchEvent.PlayerLeft(name));
-      }
-  }
+    @Override
+    synchronized protected void clientException(ConnectionToClient client, Throwable exception) {
+        Object stored = client.getInfo("username");
+        if (stored instanceof String name && clientsByName.remove(name.toLowerCase(), client)) {
+            System.out.println("User " + name + " disconnected");
+            this.sendToAll(name + " left.");
+            manager.cancelPendingTarget(name);
+            manager.submitEvent(new MatchEvent.PlayerLeft(name));
+        }
+    }
 
 }
 //End of EchoServer class

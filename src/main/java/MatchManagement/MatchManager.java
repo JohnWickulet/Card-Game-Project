@@ -1,12 +1,17 @@
 package MatchManagement;
 
+import DataPermanence.DeckCardConnectionDAO;
 import Model.*;
 import Model.CardSpecs.*;
+import common.DeckValidator;
+import common.ValidationResult;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.*;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.*;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static MatchManagement.MatchManager.MatchPhase.*;
 import static Model.CardSpecs.Duration.*;
@@ -28,32 +33,57 @@ public class MatchManager implements Runnable {
 
     private static final int REQUIRED_PLAYERS = 2;
     private static final int STARTING_HAND_SIZE = 7;
+    private static final Path DEFAULT_CARDS_DIR = Path.of("src/main/resources/cards");
+
+    private final Set<String> abortedPlayers = ConcurrentHashMap.newKeySet();
 
     private static final class LobbySlot {
         Integer deckId;
         boolean ready;
     }
 
+    private record PendingTargetChoice(
+            String playerName,
+            int candidateCount,
+            int minChoices,
+            int maxChoices,
+            boolean optional,
+            CompletableFuture<List<Integer>> future // 0-based distinct indices, or empty list if skipped
+    ) {}
+
     private final MatchTransport transport;
     private final BlockingQueue<MatchEvent> inbox = new LinkedBlockingQueue<>();
     private final Map<String, LobbySlot> lobbySlots = new LinkedHashMap<>();
-    private final HashMap<Duration, List<Modifier>> modifiers = new HashMap<>();
+    private final EnumMap<Duration, List<Modifier>> modifiers = new EnumMap<>(Duration.class);
 
-    private List<PlayerInstance> players = new ArrayList<>();
+    private final Object modifiersLock = new Object();
+    private final Object targetLock = new Object();
+    private final Object registryLock = new Object();
+
+    private CardRegistry cardRegistry;
+    private DeckValidator deckValidator;
+
+    private volatile List<PlayerInstance> players = List.of();
+    private volatile PendingTargetChoice pendingTargetChoice;
     private MatchPhase state = LOBBY;
     private volatile boolean isRunning;
     private Thread managerThread;
 
     public MatchManager(MatchTransport transport) {
+        this(transport, null, null);
+    }
+
+    public MatchManager(MatchTransport transport, CardRegistry cardRegistry, DeckValidator deckValidator) {
         this.transport = Objects.requireNonNull(transport, "MatchTransport cannot be null");
-        this.modifiers.put(END_OF_TURN, new ArrayList<>());
-        this.modifiers.put(END_OF_ROUND, new ArrayList<>());
-        this.modifiers.put(PERMANENT, new ArrayList<>());
-        this.modifiers.put(WHILE_ATTACHED, new ArrayList<>());
+        this.cardRegistry = cardRegistry;
+        this.deckValidator = deckValidator;
+        for (Duration duration : Duration.values()) {
+            this.modifiers.put(duration, new ArrayList<>());
+        }
     }
 
     public synchronized void start() {
-        if (isRunning) {
+        if (isRunning || (managerThread != null && managerThread.isAlive())) {
             return;
         }
         isRunning = true;
@@ -62,10 +92,25 @@ public class MatchManager implements Runnable {
         managerThread.start();
     }
 
-    public synchronized void stop() {
-        isRunning = false;
-        if (managerThread != null) {
-            managerThread.interrupt();
+    public void stop() {
+        Thread toStop;
+        synchronized (this) {
+            isRunning = false;
+            toStop = managerThread;
+            cancelPendingTarget(null);
+            if (toStop != null) {
+                toStop.interrupt();
+            } else {
+                resetState();
+                return;
+            }
+        }
+        if (toStop != Thread.currentThread()) {
+            try {
+                toStop.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -75,8 +120,115 @@ public class MatchManager implements Runnable {
         }
     }
 
+    public void submitTargetChoice(String username, String rawArg) {
+        if (username == null) {
+            return;
+        }
+        PendingTargetChoice pending;
+        synchronized (targetLock) {
+            pending = this.pendingTargetChoice;
+        }
+        if (pending == null) {
+            transport.sendToPlayer(username, "MATCH: No target selection is pending.");
+            return;
+        }
+        if (!pending.playerName().equalsIgnoreCase(username)) {
+            transport.sendToPlayer(username, "MATCH: Waiting for " + pending.playerName() + " to pick.");
+            return;
+        }
+
+        String arg = rawArg == null ? "" : rawArg.trim();
+        if (arg.isEmpty()) {
+            transport.sendToPlayer(username, formatUsageHint(pending));
+            return;
+        }
+
+        if ("skip".equalsIgnoreCase(arg)) {
+            if (!pending.optional()) {
+                transport.sendToPlayer(username,
+                        "MATCH: Selection is required. " + formatUsageHint(pending));
+                return;
+            }
+            if (!pending.future().complete(List.of())) {
+                transport.sendToPlayer(username, "MATCH: Selection already submitted.");
+            }
+            return;
+        }
+
+        String[] tokens = arg.split("[,\\s]+");
+        Set<Integer> uniqueIndices = new LinkedHashSet<>();
+        for (String token : tokens) {
+            if (token.isEmpty()) {
+                continue;
+            }
+            int choice;
+            try {
+                choice = Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                transport.sendToPlayer(username,
+                        "MATCH: Invalid number '" + token + "'. " + formatUsageHint(pending));
+                return;
+            }
+            if (choice < 1 || choice > pending.candidateCount()) {
+                transport.sendToPlayer(username,
+                        "MATCH: Pick numbers between 1 and " + pending.candidateCount() + ".");
+                return;
+            }
+            if (!uniqueIndices.add(choice - 1)) {
+                transport.sendToPlayer(username,
+                        "MATCH: Duplicate choice '" + choice + "' is not allowed.");
+                return;
+            }
+        }
+
+        int count = uniqueIndices.size();
+        if (count < pending.minChoices() || count > pending.maxChoices()) {
+            transport.sendToPlayer(username, formatUsageHint(pending));
+            return;
+        }
+
+        if (!pending.future().complete(List.copyOf(uniqueIndices))) {
+            transport.sendToPlayer(username, "MATCH: Selection already submitted.");
+        }
+    }
+
+    private String formatUsageHint(PendingTargetChoice pending) {
+        String skipSuffix = pending.optional() ? " or '#skip'." : ".";
+        if (pending.minChoices() == pending.maxChoices()) {
+            if (pending.minChoices() == 1) {
+                return "Usage: '#target <1-" + pending.candidateCount() + ">'" + skipSuffix;
+            }
+            return "Usage: Pick " + pending.minChoices()
+                    + " distinct numbers from 1-" + pending.candidateCount()
+                    + " (e.g. '#target 1,2')" + skipSuffix;
+        }
+        return "Usage: Pick " + pending.minChoices() + "-" + pending.maxChoices()
+                + " distinct numbers from 1-" + pending.candidateCount()
+                + " (e.g. '#target 1,2')" + skipSuffix;
+    }
+
+    public void cancelPendingTarget(String username) {
+        synchronized (targetLock) {
+            boolean active = username != null && isActivePlayer(username);
+            if (active) {
+                abortedPlayers.add(username.toLowerCase());
+            }
+            PendingTargetChoice pending = this.pendingTargetChoice;
+            if (pending != null && (username == null
+                    || active
+                    || pending.playerName().equalsIgnoreCase(username))) {
+                pending.future().cancel(true);
+            }
+        }
+    }
+
+    private boolean isActivePlayer(String username) {
+        return players.stream().anyMatch(p -> p.username.equalsIgnoreCase(username));
+    }
+
     @Override
     public void run() {
+        Thread self = Thread.currentThread();
         try {
             while (isRunning) {
                 MatchEvent event = inbox.take();
@@ -85,11 +237,33 @@ public class MatchManager implements Runnable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            isRunning = false;
+            synchronized (this) {
+                if (managerThread == self) {
+                    isRunning = false;
+                    managerThread = null;
+                    resetState();
+                }
+            }
         }
     }
 
+    private void resetState() {
+        cancelPendingTarget(null);
+        inbox.clear();
+        lobbySlots.clear();
+        players = List.of();
+        synchronized (targetLock) {
+            abortedPlayers.clear();
+        }
+        clearModifiers();
+        state = LOBBY;
+    }
+
     private void handleEvent(MatchEvent event) {
+        if (!isRunning || Thread.currentThread().isInterrupted()) {
+            return;
+        }
+
         if (state != LOBBY) {
             if (event instanceof MatchEvent.PlayerLeft left && lobbySlots.containsKey(left.username())) {
                 transport.sendToAll("MATCH: " + left.username() + " disconnected. Returning to lobby.");
@@ -116,7 +290,7 @@ public class MatchManager implements Runnable {
         switch (event) {
             case MatchEvent.PlayerJoined joined -> {
                 String user = joined.username();
-                if (lobbySlots.containsKey(user)) {
+                if (user == null || user.isBlank() || lobbySlots.containsKey(user)) {
                     return;
                 }
                 if (lobbySlots.size() >= REQUIRED_PLAYERS) {
@@ -144,6 +318,7 @@ public class MatchManager implements Runnable {
                     transport.sendToPlayer(select.username(), "LOBBY: Deck ID must be a positive integer.");
                     return;
                 }
+                // TODO: Verify deck ownership once EchoServer passes authenticated player IDs / deck lookup.
                 slot.deckId = select.deckId();
                 slot.ready = false; // changing deck cancels ready state
                 transport.sendToPlayer(select.username(),
@@ -204,17 +379,15 @@ public class MatchManager implements Runnable {
         List<String> failedUsers = new ArrayList<>();
 
         for (Map.Entry<String, LobbySlot> entry : lobbySlots.entrySet()) {
+            if (!isRunning || Thread.currentThread().isInterrupted()) {
+                return;
+            }
             String username = entry.getKey();
             LobbySlot slot = entry.getValue();
             int deckId = slot.deckId;
 
             try {
-                DeckInstance deck = new DeckInstance(deckId);
-                int cardCount = deck.getCards().size();
-                if (cardCount < STARTING_HAND_SIZE) {
-                    throw new IllegalStateException(
-                            "Deck " + deckId + " has " + cardCount + " cards (minimum " + STARTING_HAND_SIZE + ").");
-                }
+                DeckInstance deck = loadAndValidateDeck(deckId);
                 builtPlayers.add(new PlayerInstance(deck, username));
             } catch (IOException | RuntimeException e) {
                 failedUsers.add(username);
@@ -226,23 +399,27 @@ public class MatchManager implements Runnable {
         }
 
         if (!failedUsers.isEmpty() || builtPlayers.size() != REQUIRED_PLAYERS) {
+            for (LobbySlot slot : lobbySlots.values()) {
+                slot.ready = false; // prevent unexpected auto-start when failed player re-readies
+            }
             state = LOBBY;
             transport.sendToAll("SETUP: Returned to lobby (failed decks: " + failedUsers + ").");
             broadcastLobbyStatus();
             return;
         }
 
-        modifiers.values().forEach(List::clear);
+        clearModifiers();
         Collections.shuffle(builtPlayers); // randomize who goes first
-        this.players = builtPlayers;
 
-        for (PlayerInstance player : players) {
+        for (PlayerInstance player : builtPlayers) {
             player.generateStartingHand(); // shuffles deck and draws 7
             List<String> handIds = player.hand.stream()
                     .map(CardDefinition::getId)
                     .toList();
             transport.sendToPlayer(player.username, "SETUP: Starting hand -> " + handIds);
         }
+
+        this.players = List.copyOf(builtPlayers);
 
         transport.sendToAll("SETUP: Match ready! Turn order: "
                 + players.stream().map(p -> p.username).toList());
@@ -251,13 +428,78 @@ public class MatchManager implements Runnable {
         enterStart();
     }
 
+    private DeckInstance loadAndValidateDeck(int deckId) throws IOException {
+        CardRegistry registry = getOrLoadRegistry();
+        DeckValidator validator = getOrCreateValidator(registry);
+
+        DeckCardConnectionDAO deckDAO = new DeckCardConnectionDAO();
+        List<DeckCardConnection> rows = deckDAO.findByDeckId(deckId);
+        if (rows.isEmpty()) {
+            throw new IllegalStateException("Deck " + deckId + " does not exist or has no cards.");
+        }
+
+        Map<String, Integer> cardQuantities = new LinkedHashMap<>();
+        for (DeckCardConnection row : rows) {
+            if (row.getQuantity() < 1) {
+                throw new IllegalStateException("Deck " + deckId + " contains card '"
+                        + row.getCard_id() + "' with invalid quantity " + row.getQuantity() + ".");
+            }
+            cardQuantities.merge(row.getCard_id(), row.getQuantity(), Integer::sum);
+        }
+
+        ValidationResult validation = validator.validate(cardQuantities);
+        if (!validation.valid()) {
+            throw new IllegalStateException(
+                    "Deck " + deckId + " is illegal: " + String.join(" ", validation.errors()));
+        }
+
+        List<CardDefinition> cards = new ArrayList<>(validation.totalCards());
+        for (Map.Entry<String, Integer> entry : cardQuantities.entrySet()) {
+            CardDefinition def = registry.get(entry.getKey());
+            for (int i = 0; i < entry.getValue(); i++) {
+                cards.add(def);
+            }
+        }
+
+        if (cards.size() < STARTING_HAND_SIZE) {
+            throw new IllegalStateException(
+                    "Deck " + deckId + " has " + cards.size() + " cards (minimum " + STARTING_HAND_SIZE + ").");
+        }
+
+        return new DeckInstance(cards);
+    }
+
+    private CardRegistry getOrLoadRegistry() throws IOException {
+        synchronized (registryLock) {
+            if (cardRegistry == null) {
+                CardRegistry loaded = new CardRegistry();
+                loaded.loadFromDirectory(DEFAULT_CARDS_DIR);
+                cardRegistry = loaded;
+            }
+            return cardRegistry;
+        }
+    }
+
+    private DeckValidator getOrCreateValidator(CardRegistry registry) {
+        synchronized (registryLock) {
+            if (deckValidator == null) {
+                deckValidator = new DeckValidator(registry);
+            }
+            return deckValidator;
+        }
+    }
+
     private void resetToLobby(String disconnectedUser) {
+        cancelPendingTarget(disconnectedUser);
         lobbySlots.remove(disconnectedUser);
         for (LobbySlot slot : lobbySlots.values()) {
             slot.ready = false;
         }
-        players = new ArrayList<>();
-        modifiers.values().forEach(List::clear);
+        players = List.of();
+        synchronized (targetLock) {
+            abortedPlayers.clear();
+        }
+        clearModifiers();
         state = LOBBY;
         broadcastLobbyStatus();
     }
@@ -265,6 +507,9 @@ public class MatchManager implements Runnable {
     // --- State 3+: START / gameplay hooks ------------------------------------
 
     private void enterStart() {
+        if (players.isEmpty()) {
+            return;
+        }
         transport.sendToAll("START: Gameplay begins. First turn: " + players.getFirst().username);
         // Optional next step: handle mulligans here before moving to REGROUP / ACTION
     }
@@ -274,85 +519,572 @@ public class MatchManager implements Runnable {
     }
 
     public List<PlayerInstance> getPlayers() {
-        return Collections.unmodifiableList(players);
+        return players;
     }
 
-    // Request target/targets from player input; to be implemented
+    // --- Target Resolution ---------------------------------------------------
+
     public List<Object> requestTargets(EffectSpec effect, CardInstance origin, List<Object> previousTargets) {
-        if (effect == null || (effect.validTarget() == null && effect.defined() == null))
+        if (effect == null || (effect.validTarget() == null && effect.defined() == null)) {
             return null; // Impossible effect
+        }
 
-        // Previous target case
         if ("PREVIOUS_TARGET".equals(effect.defined())) {
-            return previousTargets == null ? List.of() : List.copyOf(previousTargets);
+            return previousTargets == null
+                    ? List.of()
+                    : previousTargets.stream().filter(Objects::nonNull).toList();
         }
 
-        // Rest of cases:
-        // defined handling
-        List<Object> definedScope = null;
+        List<Object> definedScope = resolveDefinedScope(effect.defined(), origin);
 
-        if ("YOU".equals(effect.defined()))
-            definedScope = List.of(origin.getOwner());
-        else if ("SELF".equals(effect.defined()))
-            definedScope = List.of(origin);
-        else if ("ALL_OPPONENTS".equals(effect.defined()))
-        {
-            definedScope = new ArrayList<>();
-            for (PlayerInstance player : players)
-                if (!player.equals(origin.getOwner()))
-                    definedScope.add(player);
-        }
-        else if ("EVERYONE".equals(effect.defined()) || effect.defined() == null) // if there is no defined scope, we default to selecting the broadest possible scope
-            definedScope = List.copyOf(players);
-        else if ("ATTACHED".equals(effect.defined()))
-            if (origin instanceof UpgradeInstance upgrade)
-                definedScope = List.of(upgrade.holder);
-
-        if (effect.validTarget() == null)
+        if (effect.validTarget() == null) {
             return definedScope;
+        }
+        if (definedScope.isEmpty()) {
+            return List.of();
+        }
 
-        return null;
+        String target = effect.validTarget().trim();
+        if (target.isEmpty()) {
+            return List.of();
+        }
+
+        int dotIndex = target.indexOf('.');
+        String baseType = dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target;
+        List<String> modifierList = dotIndex >= 0
+                ? Arrays.stream(target.substring(dotIndex + 1).split("\\+"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList()
+                : List.of();
+
+        PlayerInstance owner = origin != null ? origin.getOwner() : null;
+
+        return switch (baseType) {
+            case "UNIT" -> selectCardTargets(
+                    expandBoardCards(definedScope, UnitInstance.class),
+                    origin, owner, modifierList, effect, "a unit", baseType);
+
+            case "CHAMPION" -> selectCardTargets(
+                    expandBoardCards(definedScope, ChampionInstance.class),
+                    origin, owner, modifierList, effect, "a champion", baseType);
+
+            case "ARTIFACT" -> selectCardTargets(
+                    expandBoardCards(definedScope, ArtifactInstance.class),
+                    origin, owner, modifierList, effect, "an artifact", baseType);
+
+            case "UPGRADE" -> selectCardTargets(
+                    expandBoardCards(definedScope, UpgradeInstance.class),
+                    origin, owner, modifierList, effect, "an upgrade", baseType);
+
+            case "EVENT" -> selectCardTargets(
+                    expandBoardCards(definedScope, EventInstance.class),
+                    origin, owner, modifierList, effect, "an event", baseType);
+
+            case "RESOURCE" -> selectCardTargets(
+                    expandResources(definedScope),
+                    origin, owner, modifierList, effect, "a resource", baseType);
+
+            case "PERMANENT" -> selectCardTargets(
+                    expandBoardCards(definedScope, PermanentInstance.class),
+                    origin, owner, modifierList, effect, "a permanent", baseType);
+
+            case "CARD" -> selectCardTargets(
+                    expandBoardCards(definedScope, CardInstance.class),
+                    origin, owner, modifierList, effect, "a card", baseType);
+
+            case "PLAYER" -> selectPlayerTargets(
+                    extractPlayers(definedScope),
+                    owner, modifierList, effect, "a player", baseType, false);
+
+            // HAND and DISCARD return PlayerInstance objects (with non-empty zones)
+            // so AbilityUtils can call chooseCardsFromHand / chooseCardsFromDiscard unchanged.
+            case "HAND" -> selectPlayerTargets(
+                    extractPlayers(definedScope).stream().filter(p -> !p.hand.isEmpty()).toList(),
+                    owner, modifierList, effect, "a player's hand", baseType, true);
+
+            case "DISCARD" -> selectPlayerTargets(
+                    extractPlayers(definedScope).stream().filter(p -> !p.discard.isEmpty()).toList(),
+                    owner, modifierList, effect, "a player's discard pile", baseType, true);
+
+            case "UNIT_OR_PLAYER" -> selectUnitOrPlayerTargets(
+                    definedScope, origin, owner, modifierList, effect, baseType);
+
+            default -> throw new IllegalArgumentException("Unknown validTarget type: " + baseType);
+        };
     }
 
     public List<Object> requestTargets(EffectSpec effect, CardInstance origin) {
         return requestTargets(effect, origin, List.of());
     }
 
+    private <T extends CardInstance> List<T> expandBoardCards(List<Object> definedScope, Class<T> cardClass) {
+        return definedScope.stream()
+                .flatMap(item -> item instanceof PlayerInstance player
+                        ? player.board.stream()
+                        : Stream.of(item))
+                .filter(cardClass::isInstance)
+                .map(cardClass::cast)
+                .distinct()
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    private List<ResourceInstance> expandResources(List<Object> definedScope) {
+        return definedScope.stream()
+                .flatMap(item -> item instanceof PlayerInstance player
+                        ? player.resources.stream()
+                        : Stream.of(item))
+                .filter(ResourceInstance.class::isInstance)
+                .map(ResourceInstance.class::cast)
+                .distinct()
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    private List<PlayerInstance> extractPlayers(List<Object> definedScope) {
+        return definedScope.stream()
+                .filter(PlayerInstance.class::isInstance)
+                .map(PlayerInstance.class::cast)
+                .distinct()
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    private <T extends CardInstance> List<Object> selectCardTargets(
+            List<T> rawCandidates,
+            CardInstance origin,
+            PlayerInstance owner,
+            List<String> modifierList,
+            EffectSpec effect,
+            String promptLabel,
+            String baseType
+    ) {
+        List<T> candidates = new ArrayList<>(rawCandidates);
+
+        if (modifierList.contains("OTHER") && origin != null) {
+            candidates.remove(origin);
+        }
+        if (modifierList.contains("YOU_CTRL")) {
+            if (owner == null) {
+                return List.of();
+            }
+            candidates.removeIf(c -> c.getOwner() != owner);
+        }
+        if (modifierList.contains("OPP_CTRL")) {
+            if (owner == null) {
+                return List.of();
+            }
+            candidates.removeIf(c -> c.getOwner() == owner);
+        }
+
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        if (modifierList.contains("ALL")) {
+            return List.copyOf(candidates);
+        }
+        return promptSingleTarget(owner, candidates, effect, promptLabel, baseType);
+    }
+
+    private List<Object> selectPlayerTargets(
+            List<PlayerInstance> rawCandidates,
+            PlayerInstance owner,
+            List<String> modifierList,
+            EffectSpec effect,
+            String promptLabel,
+            String baseType,
+            boolean autoSelectSingle
+    ) {
+        List<PlayerInstance> candidates = new ArrayList<>(rawCandidates);
+
+        if (modifierList.contains("YOU_CTRL") || modifierList.contains("YOU")) {
+            if (owner == null) {
+                return List.of();
+            }
+            candidates.removeIf(p -> p != owner);
+        }
+        if (modifierList.contains("OPP_CTRL") || modifierList.contains("OPP") || modifierList.contains("OTHER")) {
+            if (owner == null) {
+                return List.of();
+            }
+            candidates.removeIf(p -> p == owner);
+        }
+
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        if (modifierList.contains("ALL")) {
+            return List.copyOf(candidates);
+        }
+        if (autoSelectSingle && candidates.size() == 1 && !effect.optional()) {
+            return List.of(candidates.getFirst());
+        }
+        return promptSingleTarget(owner, candidates, effect, promptLabel, baseType);
+    }
+
+    private List<Object> selectUnitOrPlayerTargets(
+            List<Object> definedScope,
+            CardInstance origin,
+            PlayerInstance owner,
+            List<String> modifierList,
+            EffectSpec effect,
+            String baseType
+    ) {
+        List<Object> candidates = new ArrayList<>();
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        for (Object item : definedScope) {
+            if (item instanceof PlayerInstance player) {
+                if (seen.add(player)) {
+                    candidates.add(player);
+                }
+                for (CardInstance card : player.board) {
+                    if (card instanceof UnitInstance unit && seen.add(unit)) {
+                        candidates.add(unit);
+                    }
+                }
+            } else if (item instanceof UnitInstance unit && seen.add(unit)) {
+                candidates.add(unit);
+            }
+        }
+
+        if (modifierList.contains("OTHER") && origin != null) {
+            candidates.remove(origin);
+        }
+        if (modifierList.contains("YOU_CTRL")) {
+            if (owner == null) {
+                return List.of();
+            }
+            candidates.removeIf(item -> item instanceof PlayerInstance p
+                    ? p != owner
+                    : ((CardInstance) item).getOwner() != owner);
+        }
+        if (modifierList.contains("OPP_CTRL")) {
+            if (owner == null) {
+                return List.of();
+            }
+            candidates.removeIf(item -> item instanceof PlayerInstance p
+                    ? p == owner
+                    : ((CardInstance) item).getOwner() == owner);
+        }
+
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        if (modifierList.contains("ALL")) {
+            return List.copyOf(candidates);
+        }
+        return promptSingleTarget(owner, candidates, effect, "a unit or player", baseType);
+    }
+
+    private List<Integer> promptForIndices(
+            PlayerInstance chooser,
+            int candidateCount,
+            int minChoices,
+            int maxChoices,
+            boolean optional,
+            String promptMessage
+    ) {
+        if (chooser == null || candidateCount <= 0 || maxChoices <= 0) {
+            return List.of();
+        }
+
+        PendingTargetChoice pending = new PendingTargetChoice(
+                chooser.username,
+                candidateCount,
+                minChoices,
+                maxChoices,
+                optional,
+                new CompletableFuture<>()
+        );
+
+        synchronized (targetLock) {
+            if (!isRunning || Thread.currentThread().isInterrupted() || !abortedPlayers.isEmpty()) {
+                return List.of();
+            }
+            this.pendingTargetChoice = pending;
+        }
+
+        transport.sendToPlayer(chooser.username, promptMessage);
+
+        try {
+            List<Integer> chosen = pending.future().get();
+            if (chosen == null || chosen.isEmpty()) {
+                return List.of();
+            }
+            return chosen;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return List.of();
+        } catch (CancellationException | ExecutionException e) {
+            return List.of();
+        } finally {
+            synchronized (targetLock) {
+                if (this.pendingTargetChoice == pending) {
+                    this.pendingTargetChoice = null;
+                }
+            }
+        }
+    }
+
+    private List<Object> promptSingleTarget(
+            PlayerInstance chooser,
+            List<?> candidates,
+            EffectSpec effect,
+            String promptLabel,
+            String baseType
+    ) {
+        if (chooser == null || candidates.isEmpty()) {
+            return List.of();
+        }
+
+        StringBuilder msg = new StringBuilder("TARGET: Choose ")
+                .append(promptLabel)
+                .append(" for ")
+                .append(effect.api())
+                .append(":");
+        for (int i = 0; i < candidates.size(); i++) {
+            msg.append("\n  ").append(i + 1).append(") ")
+                    .append(formatCandidate(candidates.get(i), baseType));
+        }
+        msg.append("\nReply with '#target <1-").append(candidates.size()).append(">")
+                .append(effect.optional() ? "' or '#skip'." : "'.");
+
+        List<Integer> chosen = promptForIndices(
+                chooser, candidates.size(), 1, 1, effect.optional(), msg.toString());
+        if (chosen.isEmpty()) {
+            return List.of();
+        }
+        int idx = chosen.getFirst();
+        if (idx < 0 || idx >= candidates.size()) {
+            return List.of();
+        }
+        return List.of(candidates.get(idx));
+    }
+
     // Request cards from the hand of the target
     public List<CardDefinition> chooseCardsFromHand(PlayerInstance target, EffectSpec effect, CardInstance origin) {
-        return null;
+        if (target == null || effect == null) {
+            return List.of();
+        }
+        // Hand is a hidden zone: target chooses from their own hand.
+        // Swap to (origin != null && origin.getOwner() != null ? origin.getOwner() : target)
+        // if you want the caster to look at and pick from the opponent's hand.
+        return promptCardChoices(target, target, target.hand, "hand", effect);
     }
 
     // Request cards from the discard of the target
     public List<CardDefinition> chooseCardsFromDiscard(PlayerInstance target, EffectSpec effect, CardInstance origin) {
-        return null;
+        if (target == null || effect == null) {
+            return List.of();
+        }
+        // Discard is public information: the card's owner chooses (falling back to target if origin has no owner).
+        PlayerInstance chooser = (origin != null && origin.getOwner() != null)
+                ? origin.getOwner()
+                : target;
+        return promptCardChoices(chooser, target, target.discard, "discard pile", effect);
     }
+
+    private List<CardDefinition> promptCardChoices(
+            PlayerInstance chooser,
+            PlayerInstance zoneOwner,
+            List<CardDefinition> zone,
+            String zoneLabel,
+            EffectSpec effect
+    ) {
+        if (chooser == null || zoneOwner == null || zone == null || zone.isEmpty()) {
+            return List.of();
+        }
+
+        int requestedCount = effect.amount();
+        if (requestedCount <= 0) {
+            return List.of();
+        }
+
+        List<CardDefinition> snapshot = List.copyOf(zone);
+        int requiredCount = Math.min(requestedCount, snapshot.size());
+
+        // Mandatory effect where the zone has no more cards than needed -> auto-select all
+        if (!effect.optional() && snapshot.size() <= requiredCount) {
+            return snapshot;
+        }
+
+        String ownerLabel = chooser == zoneOwner
+                ? "your " + zoneLabel
+                : zoneOwner.username + "'s " + zoneLabel;
+
+        StringBuilder msg = new StringBuilder("CARDS: Choose ")
+                .append(requiredCount == 1 ? "1 card" : requiredCount + " cards")
+                .append(" from ")
+                .append(ownerLabel)
+                .append(" for ")
+                .append(effect.api())
+                .append(":");
+        for (int i = 0; i < snapshot.size(); i++) {
+            msg.append("\n  ").append(i + 1).append(") ")
+                    .append(formatCardDefinition(snapshot.get(i)));
+        }
+
+        if (requiredCount == 1) {
+            msg.append("\nReply with '#target <1-").append(snapshot.size()).append(">'");
+        } else {
+            msg.append("\nReply with ").append(requiredCount)
+                    .append(" distinct numbers from 1-").append(snapshot.size())
+                    .append(" (e.g. '#target 1,2')");
+        }
+        msg.append(effect.optional() ? " or '#skip'." : ".");
+
+        List<Integer> chosenIndices = promptForIndices(
+                chooser, snapshot.size(), requiredCount, requiredCount, effect.optional(), msg.toString());
+        if (chosenIndices.isEmpty()) {
+            return List.of();
+        }
+
+        List<CardDefinition> chosenCards = new ArrayList<>(chosenIndices.size());
+        for (int idx : chosenIndices) {
+            if (idx >= 0 && idx < snapshot.size()) {
+                chosenCards.add(snapshot.get(idx));
+            }
+        }
+        return List.copyOf(chosenCards);
+    }
+
+    private String formatCardDefinition(CardDefinition def) {
+        if (def == null) {
+            return "Unknown card";
+        }
+        String name = def.getName() != null ? def.getName() : def.getId();
+        StringBuilder sb = new StringBuilder(name)
+                .append(" [Cost ").append(def.getCost());
+        if (def.getCardType() != null) {
+            sb.append(", ").append(def.getCardType());
+        }
+        if (def instanceof UnitDefinition unit) {
+            sb.append(" ").append(unit.getPower()).append("/").append(unit.getHealth());
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    private List<Object> resolveDefinedScope(String defined, CardInstance origin) {
+        if (defined == null || "EVERYONE".equals(defined)) {
+            return List.copyOf(players);
+        }
+
+        return switch (defined) {
+            case "YOU" -> (origin != null && origin.getOwner() != null)
+                    ? List.of(origin.getOwner())
+                    : List.of();
+            case "SELF" -> origin != null ? List.of(origin) : List.of();
+            case "ALL_OPPONENTS" -> {
+                if (origin == null || origin.getOwner() == null) {
+                    yield List.of();
+                }
+                PlayerInstance owner = origin.getOwner();
+                List<Object> opponents = new ArrayList<>();
+                for (PlayerInstance player : players) {
+                    if (player != owner) {
+                        opponents.add(player);
+                    }
+                }
+                yield List.copyOf(opponents);
+            }
+            case "ATTACHED" -> (origin instanceof UpgradeInstance upgrade && upgrade.holder != null)
+                    ? List.of(upgrade.holder)
+                    : List.of();
+            default -> throw new IllegalArgumentException("Unknown defined target scope: " + defined);
+        };
+    }
+
+    private String formatCandidate(Object candidate, String baseType) {
+        if (candidate instanceof PlayerInstance player) {
+            return switch (baseType) {
+                case "HAND" -> player.username + " (Hand: " + player.hand.size() + " cards)";
+                case "DISCARD" -> player.username + " (Discard: " + player.discard.size() + " cards)";
+                default -> player.username + " (HP: " + player.hp
+                        + ", Hand: " + player.hand.size()
+                        + ", Discard: " + player.discard.size() + ")";
+            };
+        }
+
+        if (candidate instanceof CardInstance card) {
+            CardDefinition def = card.getDefinition();
+            String cardName = (def != null && def.getName() != null)
+                    ? def.getName()
+                    : (def != null ? def.getId() : card.getClass().getSimpleName());
+            String ownerName = card.getOwner() != null ? card.getOwner().username : "unknown";
+
+            StringBuilder sb = new StringBuilder(cardName)
+                    .append(" [").append(ownerName).append("]");
+
+            if (card instanceof ResourceInstance) {
+                sb.append(" (RESOURCE)");
+            } else if (card instanceof UnitInstance unit) {
+                sb.append(" (").append(unit.power).append("/").append(unit.health).append(")");
+            } else if (card instanceof UpgradeInstance upgrade && upgrade.holder != null) {
+                CardDefinition holderDef = upgrade.holder.getDefinition();
+                String holderName = (holderDef != null && holderDef.getName() != null)
+                        ? holderDef.getName()
+                        : "Unit";
+                sb.append(" (attached to ").append(holderName).append(")");
+            } else if (def != null && def.getCardType() != null) {
+                sb.append(" (").append(def.getCardType()).append(")");
+            }
+
+            if (card instanceof PermanentInstance perm && perm.isTapped) {
+                sb.append(" [tapped]");
+            }
+            return sb.toString();
+        }
+
+        return String.valueOf(candidate);
+    }
+
+    // --- Modifiers -----------------------------------------------------------
 
     public void addModifier(Duration duration, Modifier modifier) {
         if (duration == null) {
             throw new IllegalArgumentException("Modifier duration cannot be null");
         }
-
-        modifiers.get(duration).add(modifier);
-        modifier.attach();
+        Objects.requireNonNull(modifier, "Modifier cannot be null");
+        synchronized (modifiersLock) {
+            modifiers.get(duration).add(modifier);
+            modifier.attach();
+        }
     }
 
     public void removeModifiers(Duration duration) {
-        List<Modifier> list = modifiers.get(duration);
-        if (list == null) {
+        if (duration == null) {
             return;
         }
-        for (Modifier modifier : list) {
-            modifier.detach();
+        synchronized (modifiersLock) {
+            List<Modifier> list = modifiers.get(duration);
+            if (list == null) {
+                return;
+            }
+            List<Modifier> toDetach = new ArrayList<>(list);
+            list.clear();
+            for (Modifier modifier : toDetach) {
+                modifier.detach();
+            }
         }
-        list.clear();
     }
 
     public void removeModifier(Duration duration, Modifier modifier) {
-        List<Modifier> list = modifiers.get(duration);
-        if (list == null || modifier == null) return;
-        if (list.remove(modifier)) {
-            modifier.detach();
+        if (duration == null || modifier == null) {
+            return;
+        }
+        synchronized (modifiersLock) {
+            List<Modifier> list = modifiers.get(duration);
+            if (list != null && list.remove(modifier)) {
+                modifier.detach();
+            }
+        }
+    }
+
+    private void clearModifiers() {
+        synchronized (modifiersLock) {
+            for (List<Modifier> list : modifiers.values()) {
+                list.clear();
+            }
         }
     }
 }
