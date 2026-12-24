@@ -3,7 +3,11 @@ package ClientServer;// This file contains material supporting section 3.7 of th
 // license found at www.lloseng.com 
 
 import java.io.*;
+import java.util.concurrent.ConcurrentHashMap;
+
 import ClientServer.ocsf.server.*;
+import MatchManagement.MatchManager;
+import MatchManagement.MatchManager.*;
 
 /**
  * This class overrides some of the methods in the abstract 
@@ -15,7 +19,7 @@ import ClientServer.ocsf.server.*;
  * @author Paul Holden
  * @version July 2000
  */
-public class EchoServer extends AbstractServer 
+public class EchoServer extends AbstractServer implements MatchTransport
 {
   //Class variables *************************************************
   
@@ -25,7 +29,11 @@ public class EchoServer extends AbstractServer
   final public static int DEFAULT_PORT = 5555;
 
   private boolean isClosed = true;
-  
+
+  private final ConcurrentHashMap<String, ConnectionToClient> clientsByName = new ConcurrentHashMap<>();
+
+  private MatchManager manager;
+
   //Constructors ****************************************************
   
   /**
@@ -35,7 +43,8 @@ public class EchoServer extends AbstractServer
    */
   public EchoServer(int port) 
   {
-    super(port);
+      super(port);
+      this.manager = new MatchManager(this);
   }
 
   
@@ -47,11 +56,61 @@ public class EchoServer extends AbstractServer
    * @param msg The message received from the client.
    * @param client The connection from which the message originated.
    */
-  public void handleMessageFromClient
-    (Object msg, ConnectionToClient client)
-  {
-    System.out.println("Message received: " + msg + " from " + client);
-    this.sendToAllClients(msg);
+  @Override
+  public synchronized void handleMessageFromClient(Object msg, ConnectionToClient client) {
+      if (!(msg instanceof String actualMsg)) {
+          return;
+      }
+
+      if (actualMsg.startsWith("#Username=")) {
+          if (client.getInfo("username") != null) {
+              sendSafely(client,"Username is already set.");
+              return;
+          }
+          String requestedName = actualMsg.substring(10).trim();
+          if (requestedName.isEmpty()) {
+              sendSafely(client,"Username cannot be empty");
+              return;
+          }
+          if (clientsByName.putIfAbsent(requestedName.toLowerCase(), client) != null) {
+              try {
+                  sendSafely(client,"Username '" + requestedName + "' is already taken.");
+                  client.close();
+              } catch (IOException ignored) {}
+              return;
+          }
+          client.setInfo("username", requestedName);
+          System.out.println("User " + requestedName + " connected");
+          this.sendToAll(requestedName + " joined.");
+          manager.submitEvent(new MatchEvent.PlayerJoined(requestedName));
+          return;
+      }
+
+      Object stored = client.getInfo("username");
+      if (!(stored instanceof String sender)) {
+          return; // ignore messages before #Username= completes
+      }
+
+      if (actualMsg.startsWith("#deck ")) {
+          try {
+              int deckId = Integer.parseInt(actualMsg.substring(6).trim());
+              manager.submitEvent(new MatchEvent.SelectDeck(sender, deckId));
+          } catch (NumberFormatException e) {
+              sendSafely(client, "LOBBY: Usage is '#deck <deckId>'.");
+          }
+          return;
+      }
+      if (actualMsg.equalsIgnoreCase("#ready")) {
+          manager.submitEvent(new MatchEvent.SetReady(sender, true));
+          return;
+      }
+      if (actualMsg.equalsIgnoreCase("#unready")) {
+          manager.submitEvent(new MatchEvent.SetReady(sender, false));
+          return;
+      }
+
+      System.out.println("Message received: " + actualMsg + " from " + sender);
+      this.sendToAll(sender + ": " + actualMsg);
   }
 
   public void handleMessageFromServerUI(String msg)
@@ -90,33 +149,59 @@ public class EchoServer extends AbstractServer
     } else if (msg.startsWith("#getport"))
         System.out.println(this.getPort());
   }
-    
+
+    @Override
+    protected void serverStopped()
+    {
+        System.out.println
+                ("Server has stopped listening for connections.");
+    }
+
   /**
    * This method overrides the one in the superclass.  Called
    * when the server starts listening for connections.
    */
-  protected void serverStarted()
-  {
+  @Override
+  protected void serverStarted() {
       isClosed = false;
-    System.out.println
-      ("Server listening for connections on port " + getPort());
-  }
-  
-  /**
-   * This method overrides the one in the superclass.  Called
-   * when the server stops listening for connections.
-   */
-  protected void serverStopped()
-  {
-    System.out.println
-      ("Server has stopped listening for connections.");
+      manager.start();
+      System.out.println("Server listening for connections on port " + getPort());
   }
 
-  @Override
-  protected void serverClosed() {
-      isClosed = true;
-      System.out.println("Server has fully closed");
-  }
+    @Override
+    protected void serverClosed() {
+        isClosed = true;
+        manager.stop();
+        System.out.println("Server has fully closed");
+    }
+
+    @Override
+    public void sendToPlayer(String username, Object msg) {
+        if (username == null) {
+            return;
+        }
+        ConnectionToClient client = clientsByName.get(username.toLowerCase());
+        if (client != null) {
+            sendSafely(client, msg);
+        }
+    }
+
+    @Override
+    public void sendToAll(Object msg) {
+        for (ConnectionToClient client : clientsByName.values()) {
+            sendSafely(client, msg);
+        }
+    }
+
+    private void sendSafely(ConnectionToClient client, Object msg) {
+        synchronized (client) {
+            try {
+                client.sendToClient(msg);
+            } catch (IOException e) {
+                System.out.println("Failed to send message to " + client.getInfo("username"));
+            }
+        }
+    }
   
   //Class methods ***************************************************
   
@@ -156,18 +241,25 @@ public class EchoServer extends AbstractServer
   }
 
   @Override
-  protected void clientConnected(ConnectionToClient client) {
-      System.out.println("Hii :))))))");
-  }
-
-  @Override
   synchronized protected void clientDisconnected(ConnectionToClient client) {
-      System.out.println("GOOODBYE");
+      Object stored = client.getInfo("username");
+      if (stored instanceof String name && clientsByName.remove(name.toLowerCase(), client)) {
+          System.out.println("User " + name + " disconnected");
+          this.sendToAll(name + " left.");
+          manager.submitEvent(new MatchEvent.PlayerLeft(name));
+      }
+
   }
 
   @Override
   synchronized protected void clientException(ConnectionToClient client, Throwable exception) {
-      System.out.println("GOOODBYE");
+      Object stored = client.getInfo("username");
+      if (stored instanceof String name && clientsByName.remove(name.toLowerCase(), client)) {
+          System.out.println("User " + name + " disconnected");
+          this.sendToAll(name + " left.");
+          manager.submitEvent(new MatchEvent.PlayerLeft(name));
+      }
   }
+
 }
 //End of EchoServer class

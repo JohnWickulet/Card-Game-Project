@@ -27,6 +27,8 @@ public class ChatClient extends AbstractClient
    */
   ChatIF clientUI;
 
+  String username;
+
   
   //Constructors ****************************************************
   
@@ -38,12 +40,13 @@ public class ChatClient extends AbstractClient
    * @param clientUI The interface type variable.
    */
   
-  public ChatClient(String host, int port, ChatIF clientUI) 
+  public ChatClient(String host, int port, ChatIF clientUI, String username)
     throws IOException 
   {
-    super(host, port); //Call the superclass constructor
-    this.clientUI = clientUI;
-    openConnection();
+      super(host, port);
+      this.clientUI = clientUI;
+      this.username = (username == null || username.isBlank()) ? "Guest" : username.trim();
+      openConnection();
   }
 
   
@@ -132,6 +135,15 @@ public class ChatClient extends AbstractClient
   {
       clientUI.display("Connection terminated; I'm sorry listener");
       quit();
+  }
+
+  @Override
+  final protected void connectionEstablished() {
+      try {
+          sendToServer("#Username=" + username);
+      } catch (IOException e) {
+          clientUI.display("Could not send username to server.");
+      }
   }
 }
 //End of ChatClient class

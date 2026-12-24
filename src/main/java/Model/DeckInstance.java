@@ -11,6 +11,11 @@ import java.util.NoSuchElementException;
 public class DeckInstance {
     private List<CardDefinition> cards;
 
+    public DeckInstance(List<CardDefinition> cards)
+    {
+        this.cards = cards;
+    }
+
     public DeckInstance(int deckId) throws IllegalStateException , IOException
     {
         cards = new ArrayList<>();

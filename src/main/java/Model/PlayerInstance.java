@@ -11,6 +11,7 @@ import static Model.CardSpecs.Zone.EXILE;
 
 public class PlayerInstance {
     public DeckInstance deck;
+    public String username;
     public int hp;
     public int totalResources;
     public int curResources;
@@ -20,9 +21,10 @@ public class PlayerInstance {
     public List<CardDefinition> discard;
     public List<CardDefinition> exile;
 
-    public PlayerInstance(DeckInstance deck)
+    public PlayerInstance(DeckInstance deck, String username)
     {
         this.deck = deck;
+        this.username = username;
         this.hp = 30;
         this.totalResources = 0;
         this.curResources = 0;

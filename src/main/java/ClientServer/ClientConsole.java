@@ -32,7 +32,8 @@ public class ClientConsole implements ChatIF
    */
   ChatClient client;
 
-  
+  String username;
+
   //Constructors ****************************************************
 
   /**
@@ -41,11 +42,11 @@ public class ClientConsole implements ChatIF
    * @param host The host to connect to.
    * @param port The port to connect on.
    */
-  public ClientConsole(String host, int port) 
+  public ClientConsole(String host, int port, String username)
   {
     try 
     {
-      client= new ChatClient(host, port, this);
+      client= new ChatClient(host, port, this, username);
     } 
     catch(IOException exception) 
     {
@@ -102,44 +103,26 @@ public class ClientConsole implements ChatIF
    *
    * @param args The arguments received as inputs
    */
-  public static void main(String[] args) 
+  public static void main(String[] args)
   {
-    String host = "";
-    int port = 0;  //The port number
+    String host = "localhost";
+    int port = 5555;  //The port number
+    String username = "username";
 
-    int foundPort = -1;
+      for (String arg : args)
+          if (arg.startsWith("Host="))
+              host = arg.substring(5);
+          else if (arg.startsWith("Port="))
+              try {
+                  port = Integer.parseInt(arg.substring(5));
+              } catch (Exception e) {
+                  port = 5555;
+              }
+          else if (arg.startsWith("Username="))
+              username = arg.substring(9);
 
-    try
-    {
-        port = Integer.parseInt(args[1]);
-        foundPort = 1;
-    }
-    catch(ArrayIndexOutOfBoundsException e)
-    {
-        try
-        {
-            port = Integer.parseInt(args[0]);
-            foundPort = 0;
-        } catch (ArrayIndexOutOfBoundsException | NumberFormatException e2)
-        {
-            port = DEFAULT_PORT;
-        }
-    } catch (NumberFormatException e) {
-        port = DEFAULT_PORT;
-    }
 
-    try
-    {
-        if (foundPort != 0)
-            host = args[0];
-        else
-            host = args[1];
-    }
-    catch(ArrayIndexOutOfBoundsException e)
-    {
-        host = "localhost";
-    }
-    ClientConsole chat= new ClientConsole(host, port);
+    ClientConsole chat= new ClientConsole(host, port, username);
     chat.accept();  //Wait for console data
   }
 }
