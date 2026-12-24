@@ -26,4 +26,6 @@ public abstract class CardInstance {
     public void exileCard() throws IllegalArgumentException {
         this.owner.exilePermanent(this);
     }
+
+    public PlayerInstance getOwner() { return owner; }
 }

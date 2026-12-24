@@ -10,7 +10,7 @@ import java.util.NoSuchElementException;
 public class Main {
     static void main() {
         try {
-            DeckInstance deck = new DeckInstance(2);
+            DeckInstance deck = new DeckInstance(3);
             deck.shuffleDeck();
             List<CardDefinition> cards = deck.getCards();
             for (CardDefinition card : cards)

@@ -1,11 +1,7 @@
 package MatchManagement;
 
-import Model.CardDefinition;
-import Model.CardInstance;
+import Model.*;
 import Model.CardSpecs.*;
-import Model.DeckInstance;
-import Model.Modifier;
-import Model.PlayerInstance;
 
 import java.io.IOException;
 import java.util.*;
@@ -283,12 +279,37 @@ public class MatchManager implements Runnable {
 
     // Request target/targets from player input; to be implemented
     public List<Object> requestTargets(EffectSpec effect, CardInstance origin, List<Object> previousTargets) {
-        if (effect.validTarget() == null && effect.defined() == null)
+        if (effect == null || (effect.validTarget() == null && effect.defined() == null))
             return null; // Impossible effect
 
+        // Previous target case
         if ("PREVIOUS_TARGET".equals(effect.defined())) {
             return previousTargets == null ? List.of() : List.copyOf(previousTargets);
         }
+
+        // Rest of cases:
+        // defined handling
+        List<Object> definedScope = null;
+
+        if ("YOU".equals(effect.defined()))
+            definedScope = List.of(origin.getOwner());
+        else if ("SELF".equals(effect.defined()))
+            definedScope = List.of(origin);
+        else if ("ALL_OPPONENTS".equals(effect.defined()))
+        {
+            definedScope = new ArrayList<>();
+            for (PlayerInstance player : players)
+                if (!player.equals(origin.getOwner()))
+                    definedScope.add(player);
+        }
+        else if ("EVERYONE".equals(effect.defined()) || effect.defined() == null) // if there is no defined scope, we default to selecting the broadest possible scope
+            definedScope = List.copyOf(players);
+        else if ("ATTACHED".equals(effect.defined()))
+            if (origin instanceof UpgradeInstance upgrade)
+                definedScope = List.of(upgrade.holder);
+
+        if (effect.validTarget() == null)
+            return definedScope;
 
         return null;
     }

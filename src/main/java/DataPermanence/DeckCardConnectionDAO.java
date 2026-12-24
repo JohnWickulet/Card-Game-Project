@@ -43,4 +43,24 @@ public class DeckCardConnectionDAO {
             throw new RuntimeException("Failed to load cards for deck " + deckId + ": " + e.getMessage(), e);
         }
     }
+
+    public List<DeckCardConnection> findAll() {
+        String sql = "SELECT deck_id, card_id, quantity FROM deck_card_connection ORDER BY deck_id, card_id";
+        List<DeckCardConnection> rows = new ArrayList<>();
+
+        try (Connection conn = db.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                rows.add(new DeckCardConnection(
+                        rs.getInt("deck_id"),
+                        rs.getString("card_id"),
+                        rs.getInt("quantity")
+                ));
+            }
+            return rows;
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to load deck card connections: " + e.getMessage(), e);
+        }
+    }
 }
