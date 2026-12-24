@@ -20,11 +20,17 @@ public class ConnectionFactory {
 
     private ConnectionFactory() {}
 
-    private static DatabaseManager getDatabaseManager() {
+    public static synchronized void useShared(DatabaseManager manager) {
+        databaseManager = manager;
+    }
+
+    public static DatabaseManager getDatabaseManager() {
         if (databaseManager == null) {
             synchronized (ConnectionFactory.class) {
                 if (databaseManager == null) {
-                    databaseManager = DatabaseManager.initializeAndMigrate();
+                    DatabaseManager created = DatabaseManager.initializeAndMigrate();
+                    databaseManager = created;
+                    Runtime.getRuntime().addShutdownHook(new Thread(created::close));
                 }
             }
         }
