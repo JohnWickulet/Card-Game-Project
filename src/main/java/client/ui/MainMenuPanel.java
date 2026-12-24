@@ -10,7 +10,9 @@ import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
 import java.awt.*;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 public class MainMenuPanel extends JPanel {
@@ -34,6 +36,7 @@ public class MainMenuPanel extends JPanel {
             CardRegistry registry,
             Consumer<DeckData> onEditDeck,
             Runnable onNewDeck,
+            BiConsumer<DeckData, List<String>> onLaunchMatch,
             Runnable onLogout
     ) {
         setLayout(new BorderLayout());
@@ -41,7 +44,7 @@ public class MainMenuPanel extends JPanel {
 
         // Create the 4 tab pages
         homeTab    = new HomeTabPanel();
-        playTab    = new PlayTabPanel(backend);
+        playTab    = new PlayTabPanel(backend, onLaunchMatch);
         decksTab   = new DecksTabPanel(backend, registry, onEditDeck, onNewDeck);
         profileTab = new ProfileTabPanel(backend);
 

@@ -77,11 +77,11 @@ public class DecksTabPanel extends JPanel {
         // First tile: "+ Create New Deck"
         gridPanel.add(buildNewDeckTile());
 
-        // One LoR-style DeckBox per saved deck from Neon -- to revise
-//        List<DeckData> decks = backend.getMyDecks();
-//        for (DeckData deck : decks) {
-//            gridPanel.add(new DeckBoxPanel(deck, findCoverCard(deck), () -> onEditDeck.accept(deck)));
-//        }
+        // One LoR-style DeckBox per saved deck from Neon
+        List<DeckData> decks = backend.getMyDecks();
+        for (DeckData deck : decks) {
+            gridPanel.add(new DeckBoxPanel(deck, findCoverCard(deck), () -> onEditDeck.accept(deck)));
+        }
 
         gridPanel.revalidate();
         gridPanel.repaint();

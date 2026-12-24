@@ -33,6 +33,7 @@ public class DeckbuilderPanel extends JPanel {
     private Integer editingDeckId = null;
     private String selectedCoverCardId = null;
     private final Map<String, Integer> workingCards = new LinkedHashMap<>();
+    private final List<CardViewPanel> visibleTiles = new ArrayList<>();
 
     // Top bar & filters
     private JComboBox<DeckChoice> savedDecksBox;
@@ -292,6 +293,7 @@ public class DeckbuilderPanel extends JPanel {
                 .toList();
 
         cardGridPanel.removeAll();
+        visibleTiles.clear();
 
         for (CardDefinition card : filtered) {
             CardViewPanel tile = new CardViewPanel(card);
@@ -300,11 +302,25 @@ public class DeckbuilderPanel extends JPanel {
                     this::addCardToDeck,                                    // Left-click: add 1 copy
                     c -> CardPreviewOverlay.show(this, c, registry)         // Right-click: LoR fanned preview overlay!
             );
+            visibleTiles.add(tile);
             cardGridPanel.add(tile);
         }
 
+        updateCardAvailability();
         cardGridPanel.revalidate();
         cardGridPanel.repaint();
+    }
+
+    private void updateCardAvailability() {
+        for (CardViewPanel tile : visibleTiles) {
+            DeckValidator.AddCheck check = validator.checkAddCard(workingCards, tile.getCard().getId());
+            CardViewPanel.AvailabilityState state = switch (check.status()) {
+                case ALLOWED          -> CardViewPanel.AvailabilityState.AVAILABLE;
+                case LIMIT_REACHED    -> CardViewPanel.AvailabilityState.DIMMED;
+                case ILLEGAL_FOR_DECK -> CardViewPanel.AvailabilityState.GRAYSCALE;
+            };
+            tile.setAvailability(state, check.reason());
+        }
     }
 
     private boolean matchesCostFilter(int cost, String filter) {
@@ -357,6 +373,7 @@ public class DeckbuilderPanel extends JPanel {
 
         deckListPanel.revalidate();
         deckListPanel.repaint();
+        updateCardAvailability();
     }
 
     private JPanel buildDeckRow(CardDefinition def, int quantity) {

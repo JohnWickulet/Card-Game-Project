@@ -13,6 +13,7 @@ import java.nio.file.Path;
 public class DeckbuilderLauncher {
 
     public static void main(String[] args) {
+        UiTheme.installDarkThemeDefaults();
         SwingUtilities.invokeLater(() -> {
             try {
                 CardRegistry registry = new CardRegistry();

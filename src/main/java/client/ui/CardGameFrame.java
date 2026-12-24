@@ -1,24 +1,27 @@
 package client.ui;
 
 import Model.CardRegistry;
+import client.api.DeckData;
 import client.api.DirectDbGameBackend;
 import client.api.GameClientBackend;
+import client.api.LocalDemoMatch;
 import client.api.PlayerProfile;
 import common.DeckValidator;
 import server.db.DatabaseManager;
-import client.api.DeckData;
 
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.nio.file.Path;
+import java.util.List;
 
 public class CardGameFrame extends JFrame {
 
     public static final String SCREEN_LOGIN       = "LOGIN";
     public static final String SCREEN_MAIN_MENU   = "MAIN_MENU";
     public static final String SCREEN_DECKBUILDER = "DECKBUILDER";
+    public static final String SCREEN_TABLETOP    = "TABLETOP";
 
     private final CardRegistry registry;
     private final DeckValidator validator;
@@ -29,6 +32,7 @@ public class CardGameFrame extends JFrame {
 
     private JPanel mainMenuHolder;
     private JPanel deckbuilderHolder;
+    private JPanel tabletopHolder;
 
     public CardGameFrame(CardRegistry registry, DeckValidator validator, GameClientBackend backend) {
         super("Digital Collectible Card Game");
@@ -56,6 +60,10 @@ public class CardGameFrame extends JFrame {
         deckbuilderHolder.setBackground(UiTheme.BG_DARK);
         screenContainer.add(deckbuilderHolder, SCREEN_DECKBUILDER);
 
+        tabletopHolder = new JPanel(new BorderLayout());
+        tabletopHolder.setBackground(UiTheme.BG_DARK);
+        screenContainer.add(tabletopHolder, SCREEN_TABLETOP);
+
         setContentPane(screenContainer);
         showScreen(SCREEN_LOGIN);
     }
@@ -75,6 +83,7 @@ public class CardGameFrame extends JFrame {
                 registry,
                 this::showDeckbuilder,           // clicking a deck card edits it!
                 () -> showDeckbuilder(null),     // clicking "+ New Deck" opens empty builder
+                this::startDemoMatch,            // Play tab launches TabletopPanel!
                 this::logout
         );
         menu.showTab(initialTab);
@@ -82,6 +91,31 @@ public class CardGameFrame extends JFrame {
         mainMenuHolder.revalidate();
         mainMenuHolder.repaint();
         showScreen(SCREEN_MAIN_MENU);
+    }
+
+    public void startDemoMatch(DeckData deck, List<String> opponentNames) {
+        String myName = backend.getCurrentPlayer().map(PlayerProfile::username).orElse("PlayerOne");
+        tabletopHolder.removeAll();
+
+        final TabletopPanel[] panelRef = new TabletopPanel[1];
+        LocalDemoMatch session = new LocalDemoMatch(
+                myName,
+                deck,
+                opponentNames,
+                registry,
+                view -> {
+                    if (panelRef[0] != null) panelRef[0].updateView(view);
+                },
+                () -> showMainMenu(MainMenuPanel.TAB_PLAY)
+        );
+        TabletopPanel panel = new TabletopPanel(registry, session);
+        panelRef[0] = panel;
+        session.pushState();
+
+        tabletopHolder.add(panel, BorderLayout.CENTER);
+        tabletopHolder.revalidate();
+        tabletopHolder.repaint();
+        showScreen(SCREEN_TABLETOP);
     }
 
     public void showDeckbuilder(DeckData deckToEdit) {
@@ -103,6 +137,7 @@ public class CardGameFrame extends JFrame {
         backend.logout();
         mainMenuHolder.removeAll();
         deckbuilderHolder.removeAll();
+        tabletopHolder.removeAll();
         showScreen(SCREEN_LOGIN);
     }
 
@@ -111,6 +146,7 @@ public class CardGameFrame extends JFrame {
     }
 
     public static void main(String[] args) {
+        UiTheme.installDarkThemeDefaults();
         SwingUtilities.invokeLater(() -> {
             try {
                 CardRegistry registry = new CardRegistry();

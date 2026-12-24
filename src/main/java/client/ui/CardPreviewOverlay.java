@@ -213,7 +213,8 @@ public class CardPreviewOverlay extends JComponent {
     protected void paintComponent(Graphics g) {
         Graphics2D g2 = (Graphics2D) g.create();
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
 
         int w = getWidth();
         int h = getHeight();
@@ -276,8 +277,8 @@ public class CardPreviewOverlay extends JComponent {
         cg.setColor(new Color(0, 0, 0, shadowAlpha));
         cg.fill(new RoundRectangle2D.Float(6, 10, CARD_W, CARD_H, 20, 20));
 
-        // Draw the pre-rendered upright card snapshot (crisp text + no Swing clip glitches!)
-        cg.drawImage(entry.snapshot(), 0, 0, null);
+        // Draw the 2x HiDPI pre-rendered card snapshot scaled cleanly into CARD_W x CARD_H
+        cg.drawImage(entry.snapshot(), 0, 0, CARD_W, CARD_H, null);
 
         // Smoothly darken peeking cards as they slide behind the front card
         int dimAlpha = (int) Math.round(distFromFront * 75);
@@ -474,10 +475,17 @@ public class CardPreviewOverlay extends JComponent {
     }
 
     private static BufferedImage renderSnapshot(CardDefinition card) {
+        int scale = 2; // 2x HiDPI supersampling for razor-sharp text & borders on Windows/Retina displays
         CardViewPanel view = new CardViewPanel(card);
         view.setSize(CARD_W, CARD_H);
-        BufferedImage img = new BufferedImage(CARD_W, CARD_H, BufferedImage.TYPE_INT_ARGB);
+        BufferedImage img = new BufferedImage(CARD_W * scale, CARD_H * scale, BufferedImage.TYPE_INT_ARGB);
         Graphics2D ig = img.createGraphics();
+        ig.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        ig.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        ig.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+        ig.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        ig.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+        ig.scale(scale, scale);
         view.printAll(ig);
         ig.dispose();
         return img;
