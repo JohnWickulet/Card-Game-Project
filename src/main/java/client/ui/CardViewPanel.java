@@ -28,7 +28,10 @@ public class CardViewPanel extends JPanel {
     private final Integer levelProgress;
     private final boolean exhausted;
 
+    public enum AvailabilityState { AVAILABLE, DIMMED, GRAYSCALE }
+
     private boolean selected = false;
+    private AvailabilityState availability = AvailabilityState.AVAILABLE;
     private final Color typeColor;
 
     // 1. Deckbuilder / Library / Hand constructor (base stats)
@@ -67,6 +70,18 @@ public class CardViewPanel extends JPanel {
         repaint();
     }
 
+    /**
+     * Controls Deckbuilder availability visual:
+     * - AVAILABLE: full color
+     * - DIMMED: darkened overlay (e.g. max copies / deck full)
+     * - GRAYSCALE: fully desaturated black-and-white (e.g. wrong aspect / champion limit reached)
+     */
+    public void setAvailability(AvailabilityState state, String reasonTooltip) {
+        this.availability = (state != null) ? state : AvailabilityState.AVAILABLE;
+        setToolTipText(this.availability == AvailabilityState.AVAILABLE ? null : reasonTooltip);
+        repaint();
+    }
+
     public void setClickHandlers(
             Consumer<CardDefinition> onLeftClick,
             Consumer<CardDefinition> onRightClick
@@ -86,12 +101,40 @@ public class CardViewPanel extends JPanel {
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
-        Graphics2D g2 = (Graphics2D) g.create();
-        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-
         int w = getWidth();
         int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        if (availability == AvailabilityState.GRAYSCALE) {
+            // 2x HiDPI buffer so grayed-out cards stay sharp on Windows display scaling
+            int scale = 2;
+            BufferedImage buf = new BufferedImage(w * scale, h * scale, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D cg = buf.createGraphics();
+            cg.scale(scale, scale);
+            paintCard(cg, w, h);
+            cg.dispose();
+            desaturateInPlace(buf);
+
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.85f));
+            g2.drawImage(buf, 0, 0, w, h, null);
+            g2.dispose();
+            return;
+        }
+
+        Graphics2D g2 = (Graphics2D) g.create();
+        paintCard(g2, w, h);
+        g2.dispose();
+    }
+
+    private void paintCard(Graphics2D g2, int w, int h) {
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+
         int pad = 4;
         int arc = 18;
 
@@ -203,12 +246,22 @@ public class CardViewPanel extends JPanel {
             }
         }
 
+        // 5–7. Corner Badges (clipped cleanly inside the card frame, styled to match the card border)
+        boolean isDimmed = (availability == AvailabilityState.DIMMED);
+        Color badgeBorder = isDimmed ? UiTheme.BORDER_SUBTLE : typeColor;
+        Graphics2D badgeG = (Graphics2D) g2.create();
+        badgeG.clip(outerClip);
+
         // 5. Top-Left Corner Badge: Cost
-        drawCornerBadge(g2, pad, pad, badgeW, badgeH, UiTheme.ACCENT_BLUE.darker(),
+        drawCornerBadge(badgeG, pad - 1, pad - 1, badgeW + 1, badgeH + 1,
+                pad, pad, badgeW, badgeH,
+                UiTheme.ACCENT_BLUE.darker(), badgeBorder,
                 String.valueOf(card.getCost()), UiTheme.TEXT_PRIMARY);
 
         // 6. Top-Right Corner Badge: Aspect Icons
-        drawAspectsBadge(g2, w - pad - badgeW, pad, badgeW, badgeH, card.getAspects());
+        drawAspectsBadge(badgeG, w - pad - badgeW, pad - 1, badgeW + 1, badgeH + 1,
+                w - pad - badgeW, pad, badgeW, badgeH,
+                badgeBorder, card.getAspects());
 
         // 7. Bottom-Left (Power) & Bottom-Right (Health) Corner Badges (Units & Champions)
         if (card instanceof UnitDefinition unit) {
@@ -223,18 +276,27 @@ public class CardViewPanel extends JPanel {
             Color healthTextColor = shownHealth < maxHp ? new Color(248, 113, 113)
                     : (shownHealth > baseHealth ? new Color(74, 222, 128) : UiTheme.TEXT_PRIMARY);
 
-            drawCornerBadge(g2, pad, h - pad - badgeH, badgeW, badgeH,
-                    new Color(120, 53, 15), String.valueOf(shownPower), powerTextColor);
-            drawCornerBadge(g2, w - pad - badgeW, h - pad - badgeH, badgeW, badgeH,
-                    new Color(127, 29, 29), String.valueOf(shownHealth), healthTextColor);
+            drawCornerBadge(badgeG, pad - 1, h - pad - badgeH, badgeW + 1, badgeH + 1,
+                    pad, h - pad - badgeH, badgeW, badgeH,
+                    new Color(120, 53, 15), badgeBorder, String.valueOf(shownPower), powerTextColor);
+            drawCornerBadge(badgeG, w - pad - badgeW, h - pad - badgeH, badgeW + 1, badgeH + 1,
+                    w - pad - badgeW, h - pad - badgeH, badgeW, badgeH,
+                    new Color(127, 29, 29), badgeBorder, String.valueOf(shownHealth), healthTextColor);
         }
+        badgeG.dispose();
 
-        // 9. Outer card border (white glow when selected)
-        g2.setColor(selected ? Color.WHITE : typeColor);
+        // 9. Outer card border (white glow when selected, muted grey when dimmed)
+        g2.setColor(selected ? Color.WHITE : (isDimmed ? UiTheme.BORDER_SUBTLE : typeColor));
         g2.setStroke(new BasicStroke(selected ? 3f : 2f));
         g2.draw(outerClip);
 
-        // 10. Exhausted overlay (live match only)
+        // 10. Darkened overlay when copy limit or deck size limit is reached
+        if (isDimmed) {
+            g2.setColor(new Color(18, 24, 38, 165));
+            g2.fill(outerClip);
+        }
+
+        // 11. Exhausted overlay (live match only)
         if (exhausted) {
             g2.setColor(new Color(15, 23, 42, 120));
             g2.fill(outerClip);
@@ -242,8 +304,6 @@ public class CardViewPanel extends JPanel {
             g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(11, w / 14)));
             drawCenteredString(g2, "EXHAUSTED", pad, h / 2 - 12, w - pad * 2, 24);
         }
-
-        g2.dispose();
     }
 
     // -------------------------------------------------------------------------
@@ -273,42 +333,62 @@ public class CardViewPanel extends JPanel {
         }
     }
 
-    private void drawCornerBadge(Graphics2D g2, int x, int y, int w, int h, Color bg, String text, Color fg) {
-        RoundRectangle2D box = new RoundRectangle2D.Float(x, y, w, h, 12, 12);
+    private void drawCornerBadge(
+            Graphics2D g2,
+            int boxX, int boxY, int boxW, int boxH,
+            int contentX, int contentY, int contentW, int contentH,
+            Color bg, Color borderColor, String text, Color fg
+    ) {
+        RoundRectangle2D shadow = new RoundRectangle2D.Float(boxX - 1, boxY - 1, boxW + 2, boxH + 3, 15, 15);
+        g2.setColor(new Color(0, 0, 0, 110));
+        g2.fill(shadow);
+
+        RoundRectangle2D box = new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 14, 14);
         g2.setColor(bg);
         g2.fill(box);
-        g2.setColor(UiTheme.TEXT_PRIMARY);
+        g2.setColor(new Color(borderColor.getRed(), borderColor.getGreen(), borderColor.getBlue(), 190));
         g2.setStroke(new BasicStroke(1.5f));
         g2.draw(box);
 
         g2.setColor(fg);
-        g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(13, h / 2)));
-        drawCenteredString(g2, text, x, y, w, h);
+        g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(13, contentH / 2)));
+        drawCenteredString(g2, text, contentX, contentY, contentW, contentH);
     }
 
-    private void drawAspectsBadge(Graphics2D g2, int x, int y, int w, int h, Set<Aspect> aspects) {
-        RoundRectangle2D box = new RoundRectangle2D.Float(x, y, w, h, 12, 12);
+    private void drawAspectsBadge(
+            Graphics2D g2,
+            int boxX, int boxY, int boxW, int boxH,
+            int contentX, int contentY, int contentW, int contentH,
+            Color borderColor, Set<Aspect> aspects
+    ) {
+        RoundRectangle2D shadow = new RoundRectangle2D.Float(boxX - 1, boxY - 1, boxW + 2, boxH + 3, 15, 15);
+        g2.setColor(new Color(0, 0, 0, 110));
+        g2.fill(shadow);
+
+        RoundRectangle2D box = new RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 14, 14);
         g2.setColor(UiTheme.BG_DARK);
         g2.fill(box);
-        g2.setColor(UiTheme.TEXT_PRIMARY);
+        g2.setColor(new Color(borderColor.getRed(), borderColor.getGreen(), borderColor.getBlue(), 190));
         g2.setStroke(new BasicStroke(1.5f));
         g2.draw(box);
 
         if (aspects == null || aspects.isEmpty()) return;
 
         List<Aspect> list = new ArrayList<>(aspects);
-        int dotSize = Math.min(h - 10, (w - 6) / list.size());
+        int dotSize = Math.min(contentH - 10, (contentW - 6) / list.size());
         int totalW = list.size() * dotSize + (list.size() - 1) * 3;
-        int startX = x + (w - totalW) / 2;
-        int startY = y + (h - dotSize) / 2;
+        int startX = contentX + (contentW - totalW) / 2;
+        int startY = contentY + (contentH - dotSize) / 2;
 
         for (int i = 0; i < list.size(); i++) {
             Aspect a = list.get(i);
-            Color c = UiTheme.colorForAspect(a);
-            if (c == null) c = UiTheme.TEXT_PRIMARY;
             int dx = startX + i * (dotSize + 3);
-            g2.setColor(c);
-            g2.fillOval(dx, startY, dotSize, dotSize);
+            if (!UiTheme.drawAspectIcon(g2, a, dx, startY, dotSize, true)) {
+                Color c = UiTheme.colorForAspect(a);
+                if (c == null) c = UiTheme.TEXT_PRIMARY;
+                g2.setColor(c);
+                g2.fillOval(dx, startY, dotSize, dotSize);
+            }
             g2.setColor(Color.BLACK);
             g2.setStroke(new BasicStroke(1f));
             g2.drawOval(dx, startY, dotSize, dotSize);
@@ -473,6 +553,23 @@ public class CardViewPanel extends JPanel {
             curY += lineH;
         }
         return curY;
+    }
+
+    private static void desaturateInPlace(BufferedImage img) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int[] pixels = img.getRGB(0, 0, w, h, null, 0, w);
+        for (int i = 0; i < pixels.length; i++) {
+            int argb = pixels[i];
+            int a = (argb >>> 24) & 0xFF;
+            if (a == 0) continue;
+            int r = (argb >>> 16) & 0xFF;
+            int g = (argb >>> 8) & 0xFF;
+            int b = argb & 0xFF;
+            int lum = (int) (0.299 * r + 0.587 * g + 0.114 * b);
+            pixels[i] = (a << 24) | (lum << 16) | (lum << 8) | lum;
+        }
+        img.setRGB(0, 0, w, h, pixels, 0, w);
     }
 
     private static BufferedImage loadImage(String resourcePath) {

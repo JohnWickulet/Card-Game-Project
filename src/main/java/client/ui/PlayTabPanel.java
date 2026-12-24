@@ -12,12 +12,14 @@ import java.awt.*;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 public class PlayTabPanel extends JPanel {
 
     private enum PlayMode { UNRANKED, RANKED, BOTS, PRIVATE_LOBBY }
 
     private final GameClientBackend backend;
+    private final BiConsumer<DeckData, List<String>> onLaunchMatch;
     private PlayMode selectedMode = PlayMode.UNRANKED;
 
     private final Map<PlayMode, JButton> modeButtons = new LinkedHashMap<>();
@@ -30,13 +32,14 @@ public class PlayTabPanel extends JPanel {
     private ButtonGroup botDifficultyGroup;
     private JPanel lobbiesListPanel;
 
-    private record DeckOption(int deckId, String label) {
+    private record DeckOption(DeckData deck, String label) {
         @Override
         public String toString() { return label; }
     }
 
-    public PlayTabPanel(GameClientBackend backend) {
+    public PlayTabPanel(GameClientBackend backend, BiConsumer<DeckData, List<String>> onLaunchMatch) {
         this.backend = backend;
+        this.onLaunchMatch = onLaunchMatch;
 
         setLayout(new BorderLayout(0, 16));
         setBackground(UiTheme.BG_DARK);
@@ -127,16 +130,19 @@ public class PlayTabPanel extends JPanel {
         JButton playBtn = UiTheme.styledButton(btnText, UiTheme.ACCENT_BLUE);
         playBtn.setAlignmentX(Component.LEFT_ALIGNMENT);
         playBtn.addActionListener(e -> {
-            DeckOption deck = (DeckOption) deckBox.getSelectedItem();
-            if (deck == null) {
+            DeckOption chosen = (DeckOption) deckBox.getSelectedItem();
+            if (chosen == null) {
                 JOptionPane.showMessageDialog(this, "Build and save a deck in the Decks tab first!",
                         "No Deck Selected", JOptionPane.WARNING_MESSAGE);
                 return;
             }
-            JOptionPane.showMessageDialog(this,
-                    "Queued for " + title + " with deck: " + deck.label()
-                            + "\n(Live matchmaking will connect once OCSF GameServer is hooked up!)",
-                    title, JOptionPane.INFORMATION_MESSAGE);
+            if (onLaunchMatch != null) {
+                // Launch 3-player preview for Unranked so you can test the "Other Players" switcher too!
+                List<String> opps = title.contains("UNRANKED")
+                        ? List.of("ShadowBlade", "AetherMage")
+                        : List.of("IronCrown");
+                onLaunchMatch.accept(chosen.deck(), opps);
+            }
         });
 
         card.add(h);
@@ -182,15 +188,16 @@ public class PlayTabPanel extends JPanel {
         JButton startBtn = UiTheme.styledButton("Start Bot Match", UiTheme.ACCENT_GREEN);
         startBtn.setAlignmentX(Component.LEFT_ALIGNMENT);
         startBtn.addActionListener(e -> {
-            DeckOption deck = (DeckOption) botDeckBox.getSelectedItem();
-            if (deck == null) {
+            DeckOption chosen = (DeckOption) botDeckBox.getSelectedItem();
+            if (chosen == null) {
                 JOptionPane.showMessageDialog(this, "Save a deck in the Decks tab first!",
                         "No Deck Selected", JOptionPane.WARNING_MESSAGE);
                 return;
             }
             String diff = botDifficultyGroup.getSelection().getActionCommand();
-            JOptionPane.showMessageDialog(this, backend.startBotMatch(deck.deckId(), diff),
-                    "Bot Match", JOptionPane.INFORMATION_MESSAGE);
+            if (onLaunchMatch != null) {
+                onLaunchMatch.accept(chosen.deck(), List.of("Bot_" + diff));
+            }
         });
 
         card.add(h);
@@ -256,7 +263,7 @@ public class PlayTabPanel extends JPanel {
     private void populateDeckBox(JComboBox<DeckOption> box, List<DeckData> decks) {
         box.removeAllItems();
         for (DeckData deck : decks) {
-            box.addItem(new DeckOption(deck.deckId(),
+            box.addItem(new DeckOption(deck,
                     deck.name() + " (" + deck.totalCards() + " cards | " + deck.aspects() + ")"));
         }
     }

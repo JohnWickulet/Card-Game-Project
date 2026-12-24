@@ -29,8 +29,10 @@ public class AbilityUtils {
                     for (Object target : targets)
                         if (target instanceof PlayerInstance)
                             ((PlayerInstance) target).hp -= effect.amount();
-                        else if (target instanceof UnitInstance)
+                        else if (target instanceof UnitInstance) {
                             ((UnitInstance) target).health -= effect.amount();
+                            if(((UnitInstance) target).health <= 0) ((UnitInstance) target).discardCard();
+                        }
                     break;
 
                 case "HEAL":
