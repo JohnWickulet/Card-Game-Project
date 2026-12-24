@@ -282,8 +282,19 @@ public class MatchManager implements Runnable {
     }
 
     // Request target/targets from player input; to be implemented
-    public List<Object> requestTargets(EffectSpec effect, CardInstance origin) {
+    public List<Object> requestTargets(EffectSpec effect, CardInstance origin, List<Object> previousTargets) {
+        if (effect.validTarget() == null && effect.defined() == null)
+            return null; // Impossible effect
+
+        if ("PREVIOUS_TARGET".equals(effect.defined())) {
+            return previousTargets == null ? List.of() : List.copyOf(previousTargets);
+        }
+
         return null;
+    }
+
+    public List<Object> requestTargets(EffectSpec effect, CardInstance origin) {
+        return requestTargets(effect, origin, List.of());
     }
 
     // Request cards from the hand of the target

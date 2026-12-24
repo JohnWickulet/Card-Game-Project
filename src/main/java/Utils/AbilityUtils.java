@@ -14,13 +14,16 @@ public class AbilityUtils {
     /**
      *  Target can be: a player(including self), all players, a card(including self), other cards
      *  For the optional tag inside an effect: this will be checked by the MatchManager; if the returned list is null, either no target is available or the player chose not to target
-    */
-    public static void effectResolution(EffectSpec effect, CardInstance origin, MatchManager match) {
+     */
+    public static void effectResolution(EffectSpec effect, CardInstance origin, MatchManager match, List<Object> previousTargets) {
         if (effect == null)
             return;
 
         boolean isSuccessful = false;
-        List<Object> targets = match.requestTargets(effect, origin);
+        List<Object> targets = match.requestTargets(effect, origin, previousTargets);
+        List<Object> nextPrevious = (targets == null || targets.isEmpty())
+                ? List.of()
+                : List.copyOf(targets);
 
         if (targets != null && !targets.isEmpty()) {
             isSuccessful = true;
@@ -29,8 +32,10 @@ public class AbilityUtils {
                     for (Object target : targets)
                         if (target instanceof PlayerInstance)
                             ((PlayerInstance) target).hp -= effect.amount();
-                        else if (target instanceof UnitInstance)
+                        else if (target instanceof UnitInstance) {
                             ((UnitInstance) target).health -= effect.amount();
+                            if(((UnitInstance) target).health <= 0) ((UnitInstance) target).discardCard();
+                        }
                     break;
 
                 case "HEAL":
@@ -43,7 +48,7 @@ public class AbilityUtils {
 
                 case "SACRIFICE": // can only be done on other cards; since list is not empty the player chose to discard
                     for (Object target : targets)
-                            ((CardInstance) target).discardCard();
+                        ((CardInstance) target).discardCard();
                     break;
 
                 case "MILL": // can only be done on other players
@@ -141,9 +146,13 @@ public class AbilityUtils {
         }
 
         if (isSuccessful && effect.onSuccess() != null)
-            effectResolution(effect.onSuccess(), origin, match);
+            effectResolution(effect.onSuccess(), origin, match, nextPrevious);
 
         if (effect.subAbility() != null)
-            effectResolution(effect.subAbility(), origin, match);
+            effectResolution(effect.subAbility(), origin, match, nextPrevious);
+    }
+
+    public static void effectResolution(EffectSpec effect, CardInstance origin, MatchManager match) {
+        effectResolution(effect, origin, match, List.of());
     }
 }
