@@ -53,6 +53,7 @@ public class EchoServer extends AbstractServer implements MatchTransport
   /**
    * This method handles any messages received from the client.
    *
+   * This is going to probably be changed for the UI?
    * @param msg The message received from the client.
    * @param client The connection from which the message originated.
    */

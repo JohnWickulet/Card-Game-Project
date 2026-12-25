@@ -24,6 +24,7 @@ public class MatchManager implements Runnable {
         void sendToAll(Object msg);
     }
 
+    // All possible functions received from EchoServer
     public sealed interface MatchEvent {
         record PlayerJoined(String username) implements MatchEvent {}
         record PlayerLeft(String username) implements MatchEvent {}
