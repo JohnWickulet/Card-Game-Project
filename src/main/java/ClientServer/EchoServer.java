@@ -122,6 +122,24 @@ public class EchoServer extends AbstractServer implements MatchTransport
           return;
       }
 
+      String trimmedMsg = actualMsg.trim();
+      if (trimmedMsg.equalsIgnoreCase("#mulligan")) {
+          manager.submitEvent(new MatchEvent.MulliganDecision(sender, true));
+          return;
+      }
+      if (trimmedMsg.equalsIgnoreCase("#keep")) {
+          manager.submitEvent(new MatchEvent.MulliganDecision(sender, false));
+          return;
+      }
+      if (trimmedMsg.equalsIgnoreCase("#resource")) {
+          manager.submitEvent(new MatchEvent.ResourceOpeningCards(sender, ""));
+          return;
+      }
+      if (trimmedMsg.length() > 10 && trimmedMsg.substring(0, 10).equalsIgnoreCase("#resource ")) {
+          manager.submitEvent(new MatchEvent.ResourceOpeningCards(sender, trimmedMsg.substring(10)));
+          return;
+      }
+
       System.out.println("Message received: " + actualMsg + " from " + sender);
       this.sendToAll(sender + ": " + actualMsg);
   }

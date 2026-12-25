@@ -29,11 +29,23 @@ public class MatchManager implements Runnable {
         record PlayerLeft(String username) implements MatchEvent {}
         record SelectDeck(String username, int deckId) implements MatchEvent {}
         record SetReady(String username, boolean ready) implements MatchEvent {}
+        record MulliganDecision(String username, boolean mulligan) implements MatchEvent {}
+        record ResourceOpeningCards(String username, String rawIndices) implements MatchEvent {}
     }
 
     private static final int REQUIRED_PLAYERS = 2;
     private static final int STARTING_HAND_SIZE = 7;
     private static final Path DEFAULT_CARDS_DIR = Path.of("src/main/resources/cards");
+    private static final int INITIAL_RESOURCE_COUNT = 2;
+
+    private enum OpeningStep { MULLIGAN, RESOURCE, DONE }
+
+    private static final class StartProgress {
+        OpeningStep step = OpeningStep.MULLIGAN;
+        boolean mulliganUsed = false;
+    }
+
+    private final Map<String, StartProgress> startProgress = new HashMap<>();
 
     private final Set<String> abortedPlayers = ConcurrentHashMap.newKeySet();
 
@@ -155,6 +167,27 @@ public class MatchManager implements Runnable {
             return;
         }
 
+        ParsedIndices parsed = parseDistinctIndices(
+                arg, pending.candidateCount(), pending.minChoices(), pending.maxChoices());
+        if (parsed.error() != null) {
+            transport.sendToPlayer(username,
+                    "MATCH: " + parsed.error() + " " + formatUsageHint(pending));
+            return;
+        }
+
+        if (!pending.future().complete(parsed.indices())) {
+            transport.sendToPlayer(username, "MATCH: Selection already submitted.");
+        }
+    }
+
+    private record ParsedIndices(List<Integer> indices, String error) {}
+
+    private ParsedIndices parseDistinctIndices(String rawArg, int candidateCount, int minChoices, int maxChoices) {
+        String arg = rawArg == null ? "" : rawArg.trim();
+        if (arg.isEmpty()) {
+            return new ParsedIndices(null, "Empty selection.");
+        }
+
         String[] tokens = arg.split("[,\\s]+");
         Set<Integer> uniqueIndices = new LinkedHashSet<>();
         for (String token : tokens) {
@@ -165,31 +198,24 @@ public class MatchManager implements Runnable {
             try {
                 choice = Integer.parseInt(token);
             } catch (NumberFormatException e) {
-                transport.sendToPlayer(username,
-                        "MATCH: Invalid number '" + token + "'. " + formatUsageHint(pending));
-                return;
+                return new ParsedIndices(null, "Invalid number '" + token + "'.");
             }
-            if (choice < 1 || choice > pending.candidateCount()) {
-                transport.sendToPlayer(username,
-                        "MATCH: Pick numbers between 1 and " + pending.candidateCount() + ".");
-                return;
+            if (choice < 1 || choice > candidateCount) {
+                return new ParsedIndices(null, "Pick numbers between 1 and " + candidateCount + ".");
             }
             if (!uniqueIndices.add(choice - 1)) {
-                transport.sendToPlayer(username,
-                        "MATCH: Duplicate choice '" + choice + "' is not allowed.");
-                return;
+                return new ParsedIndices(null, "Duplicate choice '" + choice + "' is not allowed.");
             }
         }
 
         int count = uniqueIndices.size();
-        if (count < pending.minChoices() || count > pending.maxChoices()) {
-            transport.sendToPlayer(username, formatUsageHint(pending));
-            return;
+        if (count < minChoices || count > maxChoices) {
+            return new ParsedIndices(null,
+                    "Expected " + (minChoices == maxChoices ? minChoices : minChoices + "-" + maxChoices)
+                            + " distinct numbers.");
         }
 
-        if (!pending.future().complete(List.copyOf(uniqueIndices))) {
-            transport.sendToPlayer(username, "MATCH: Selection already submitted.");
-        }
+        return new ParsedIndices(List.copyOf(uniqueIndices), null);
     }
 
     private String formatUsageHint(PendingTargetChoice pending) {
@@ -251,6 +277,7 @@ public class MatchManager implements Runnable {
         cancelPendingTarget(null);
         inbox.clear();
         lobbySlots.clear();
+        startProgress.clear();
         players = List.of();
         synchronized (targetLock) {
             abortedPlayers.clear();
@@ -343,6 +370,12 @@ public class MatchManager implements Runnable {
                     enterSetup();
                 }
             }
+
+            case MatchEvent.MulliganDecision m ->
+                    transport.sendToPlayer(m.username(), "LOBBY: Match has not started yet.");
+
+            case MatchEvent.ResourceOpeningCards r ->
+                    transport.sendToPlayer(r.username(), "LOBBY: Match has not started yet.");
         }
     }
 
@@ -413,10 +446,6 @@ public class MatchManager implements Runnable {
 
         for (PlayerInstance player : builtPlayers) {
             player.generateStartingHand(); // shuffles deck and draws 7
-            List<String> handIds = player.hand.stream()
-                    .map(CardDefinition::getId)
-                    .toList();
-            transport.sendToPlayer(player.username, "SETUP: Starting hand -> " + handIds);
         }
 
         this.players = List.copyOf(builtPlayers);
@@ -492,6 +521,7 @@ public class MatchManager implements Runnable {
     private void resetToLobby(String disconnectedUser) {
         cancelPendingTarget(disconnectedUser);
         lobbySlots.remove(disconnectedUser);
+        startProgress.clear();
         for (LobbySlot slot : lobbySlots.values()) {
             slot.ready = false;
         }
@@ -510,16 +540,178 @@ public class MatchManager implements Runnable {
         if (players.isEmpty()) {
             return;
         }
-        transport.sendToAll("START: Gameplay begins. First turn: " + players.getFirst().username);
-        // Optional next step: handle mulligans here before moving to REGROUP / ACTION
+        startProgress.clear();
+        for (PlayerInstance player : players) {
+            startProgress.put(player.username, new StartProgress());
+            promptMulligan(player);
+        }
     }
 
     private void handleStart(MatchEvent event) {
-        // Handle mulligan or opening-turn events here
+        switch (event) {
+            case MatchEvent.MulliganDecision decision ->
+                    handleMulligan(decision.username(), decision.mulligan());
+            case MatchEvent.ResourceOpeningCards res ->
+                    handleOpeningResource(res.username(), res.rawIndices());
+            default -> {}
+        }
     }
 
-    public List<PlayerInstance> getPlayers() {
-        return players;
+    private void handleMulligan(String username, boolean wantsMulligan) {
+        StartProgress progress = startProgress.get(username);
+        PlayerInstance player = findPlayer(username);
+        if (progress == null || player == null) {
+            return;
+        }
+
+        if (progress.step != OpeningStep.MULLIGAN) {
+            if (wantsMulligan && progress.mulliganUsed) {
+                transport.sendToPlayer(username, "START: You can only mulligan once.");
+            } else if (progress.step == OpeningStep.RESOURCE) {
+                transport.sendToPlayer(username,
+                        "START: Mulligan choice already made. Choose " + INITIAL_RESOURCE_COUNT
+                                + " cards to resource (e.g. '#resource 1,2').");
+            } else {
+                transport.sendToPlayer(username,
+                        "START: Opening setup already complete. Waiting for opponent.");
+            }
+            return;
+        }
+
+        if (wantsMulligan) {
+            progress.mulliganUsed = true;
+            player.mulligan(); // returns hand to deck, shuffles, draws 7
+            progress.step = OpeningStep.RESOURCE;
+            transport.sendToAll("START: " + username + " took a mulligan.");
+        } else {
+            progress.step = OpeningStep.RESOURCE;
+            transport.sendToAll("START: " + username + " kept their opening hand.");
+        }
+
+        promptOpeningResources(player);
+    }
+
+    private void handleOpeningResource(String username, String rawIndices) {
+        StartProgress progress = startProgress.get(username);
+        PlayerInstance player = findPlayer(username);
+        if (progress == null || player == null) {
+            return;
+        }
+
+        if (progress.step == OpeningStep.MULLIGAN) {
+            transport.sendToPlayer(username,
+                    "START: Decide your mulligan first with '#mulligan' or '#keep'.");
+            return;
+        }
+        if (progress.step == OpeningStep.DONE) {
+            transport.sendToPlayer(username,
+                    "START: Opening setup already complete. Waiting for opponent.");
+            return;
+        }
+
+        int required = Math.min(INITIAL_RESOURCE_COUNT, player.hand.size());
+        if (required > 0) {
+            ParsedIndices parsed = parseDistinctIndices(rawIndices, player.hand.size(), required, required);
+            if (parsed.error() != null) {
+                transport.sendToPlayer(username,
+                        "START: " + parsed.error()
+                                + " Usage: '#resource 1,2' (pick " + required
+                                + " distinct numbers from 1-" + player.hand.size() + ").");
+                return;
+            }
+
+            // Snapshot card references before mutating hand so shifting indices
+            // never grabs the wrong card (and duplicate copies both get moved).
+            List<CardDefinition> toResource = new ArrayList<>(parsed.indices().size());
+            for (int idx : parsed.indices()) {
+                toResource.add(player.hand.get(idx));
+            }
+            for (CardDefinition card : toResource) {
+                player.resourceCard(card);
+            }
+
+            String resourcedNames = toResource.stream()
+                    .map(def -> def != null && def.getName() != null
+                            ? def.getName()
+                            : (def != null ? def.getId() : "Unknown card"))
+                    .collect(Collectors.joining(", "));
+            transport.sendToPlayer(username,
+                    "START: Resourced [" + resourcedNames + "] (Resources: "
+                            + player.curResources + "/" + player.totalResources + ")."
+                            + "\nRemaining hand (" + player.hand.size() + " cards):\n"
+                            + formatHand(player));
+        }
+
+        progress.step = OpeningStep.DONE;
+
+        if (allPlayersFinishedStart()) {
+            state = ACTION;
+            enterAction();
+        } else {
+            transport.sendToAll("START: " + username + " finished resourcing. Waiting for opponent.");
+        }
+    }
+
+    private void promptMulligan(PlayerInstance player) {
+        String msg = "START: Your opening hand:\n"
+                + formatHand(player)
+                + "\nWould you like to mulligan (once) to redraw all " + STARTING_HAND_SIZE + " cards?"
+                + "\nReply with '#mulligan' or '#keep'.";
+        transport.sendToPlayer(player.username, msg);
+    }
+
+    private void promptOpeningResources(PlayerInstance player) {
+        String msg = "START: Your hand:\n"
+                + formatHand(player)
+                + "\nChoose " + INITIAL_RESOURCE_COUNT + " distinct cards to put into your resources"
+                + " (e.g. '#resource 1,2').";
+        transport.sendToPlayer(player.username, msg);
+    }
+
+    private boolean allPlayersFinishedStart() {
+        if (players.size() != REQUIRED_PLAYERS || startProgress.size() != players.size()) {
+            return false;
+        }
+        for (PlayerInstance player : players) {
+            StartProgress progress = startProgress.get(player.username);
+            if (progress == null || progress.step != OpeningStep.DONE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private PlayerInstance findPlayer(String username) {
+        if (username == null) {
+            return null;
+        }
+        for (PlayerInstance player : players) {
+            if (player.username.equals(username)) {
+                return player;
+            }
+        }
+        return null;
+    }
+
+    private String formatHand(PlayerInstance player) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < player.hand.size(); i++) {
+            if (i > 0) {
+                sb.append('\n');
+            }
+            sb.append("  ").append(i + 1).append(") ")
+                    .append(formatCardDefinition(player.hand.get(i)));
+        }
+        return sb.toString();
+    }
+
+    // --- State 4: ACTION -----------------------------------------------------
+
+    private void enterAction() {
+        if (players.isEmpty()) {
+            return;
+        }
+        transport.sendToAll("ACTION: Opening setup complete! First turn: " + players.getFirst().username);
     }
 
     // --- Target Resolution ---------------------------------------------------
@@ -1087,4 +1279,9 @@ public class MatchManager implements Runnable {
             }
         }
     }
+
+    public List<PlayerInstance> getPlayers() {
+        return players;
+    }
+
 }
