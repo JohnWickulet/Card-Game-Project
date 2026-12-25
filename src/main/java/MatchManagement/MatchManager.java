@@ -24,7 +24,14 @@ public class MatchManager implements Runnable {
         void sendToAll(Object msg);
     }
 
-    // All possible functions received from EchoServer
+    public enum TurnAction {
+        PLAY_CARD,
+        ATTACK,
+        USE_ABILITY,
+        PASS,
+        TAKE_INITIATIVE
+    }
+
     public sealed interface MatchEvent {
         record PlayerJoined(String username) implements MatchEvent {}
         record PlayerLeft(String username) implements MatchEvent {}
@@ -32,6 +39,7 @@ public class MatchManager implements Runnable {
         record SetReady(String username, boolean ready) implements MatchEvent {}
         record MulliganDecision(String username, boolean mulligan) implements MatchEvent {}
         record ResourceOpeningCards(String username, String rawIndices) implements MatchEvent {}
+        record ChooseAction(String username, TurnAction action) implements MatchEvent {}
     }
 
     private static final int REQUIRED_PLAYERS = 2;
@@ -45,6 +53,16 @@ public class MatchManager implements Runnable {
         OpeningStep step = OpeningStep.MULLIGAN;
         boolean mulliganUsed = false;
     }
+
+    private enum TurnStep { START, PLAY, END }
+
+    private TurnStep turnStep;
+    private int activePlayerIndex;
+    private int roundNumber;
+    private boolean roundStartPending;
+    private int roundStartPlayerIndex;
+    private Integer initiativePlayerIndex;
+    private final Set<String> passedSinceLastAction = new HashSet<>();
 
     private final Map<String, StartProgress> startProgress = new HashMap<>();
 
@@ -274,6 +292,16 @@ public class MatchManager implements Runnable {
         }
     }
 
+    private void resetTurnState() {
+        turnStep = null;
+        activePlayerIndex = 0;
+        roundStartPlayerIndex = 0;
+        initiativePlayerIndex = null;
+        roundNumber = 0;
+        roundStartPending = false;
+        passedSinceLastAction.clear();
+    }
+
     private void resetState() {
         cancelPendingTarget(null);
         inbox.clear();
@@ -285,6 +313,7 @@ public class MatchManager implements Runnable {
         }
         clearModifiers();
         state = LOBBY;
+        resetTurnState();
     }
 
     private void handleEvent(MatchEvent event) {
@@ -308,7 +337,9 @@ public class MatchManager implements Runnable {
             case LOBBY -> handleLobby(event);
             case SETUP -> { /* automatic phase triggered by enterSetup() */ }
             case START -> handleStart(event);
-            case REGROUP, ACTION, END -> { /* to be implemented */ }
+            case REGROUP -> { /* to be implemented */ }
+            case ACTION -> handleAction(event);
+            case END -> handleEnd(event);
         }
     }
 
@@ -377,6 +408,9 @@ public class MatchManager implements Runnable {
 
             case MatchEvent.ResourceOpeningCards r ->
                     transport.sendToPlayer(r.username(), "LOBBY: Match has not started yet.");
+
+            case MatchEvent.ChooseAction e ->
+                    transport.sendToPlayer(e.username(), "LOBBY: Match has not started yet.");
         }
     }
 
@@ -533,6 +567,7 @@ public class MatchManager implements Runnable {
         clearModifiers();
         state = LOBBY;
         broadcastLobbyStatus();
+        resetTurnState();
     }
 
     // --- State 3+: START / gameplay hooks ------------------------------------
@@ -706,13 +741,360 @@ public class MatchManager implements Runnable {
         return sb.toString();
     }
 
-    // --- State 4: ACTION -----------------------------------------------------
+    // --- State 4: ACTION (turn loop: START -> PLAY -> END) -------------------
 
     private void enterAction() {
-        if (players.isEmpty()) {
+        if (isMatchAborted() || players.isEmpty()) {
             return;
         }
-        transport.sendToAll("ACTION: Opening setup complete! First turn: " + players.getFirst().username);
+        state = ACTION;
+        roundNumber = 1;
+        roundStartPlayerIndex = 0;
+        activePlayerIndex = 0;
+        initiativePlayerIndex = null;
+        passedSinceLastAction.clear();
+        roundStartPending = true;
+
+        transport.sendToAll("ACTION: Opening setup complete! Round "
+                + roundNumber + " begins. First turn: " + getCurrentPlayer().username);
+
+        enterTurnStart();
+    }
+
+    private void handleAction(MatchEvent event) {
+        switch (event) {
+            case MatchEvent.ChooseAction choice ->
+                    handleChooseAction(choice.username(), choice.action());
+            default -> {}
+        }
+    }
+
+    private void handleChooseAction(String username, TurnAction action) {
+        if (turnStep != TurnStep.PLAY) {
+            transport.sendToPlayer(username,
+                    "ACTION: You can only choose an action during the PLAY step.");
+            return;
+        }
+        if (!isCurrentTurnPlayer(username)) {
+            transport.sendToPlayer(username,
+                    "ACTION: Wait for your turn (" + getCurrentPlayer().username + " is playing).");
+            return;
+        }
+        if (action == null) {
+            transport.sendToPlayer(username, "ACTION: Invalid action.");
+            return;
+        }
+
+        PlayerInstance active = getCurrentPlayer();
+
+        switch (action) {
+            case PLAY_CARD -> {
+                // TODO: Validate playable cards in hand and resolve playing a card.
+                passedSinceLastAction.clear();
+                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
+                        + active.username + " chose to PLAY A CARD (resolution not implemented yet).");
+            }
+            case ATTACK -> {
+                // TODO: Validate legal attackers and resolve combat.
+                passedSinceLastAction.clear();
+                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
+                        + active.username + " chose to ATTACK (resolution not implemented yet).");
+            }
+            case USE_ABILITY -> {
+                // TODO: Validate a permanent on board has a usable activated ability and resolve it.
+                passedSinceLastAction.clear();
+                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
+                        + active.username + " chose to USE A CARD ABILITY (resolution not implemented yet).");
+            }
+            case PASS -> {
+                passedSinceLastAction.add(active.username);
+                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
+                        + active.username + " passed the turn.");
+            }
+            case TAKE_INITIATIVE -> {
+                if (initiativePlayerIndex != null) {
+                    transport.sendToPlayer(username,
+                            "ACTION: Initiative was already taken this round by "
+                                    + players.get(initiativePlayerIndex).username
+                                    + ". Choose another action or pass.");
+                    return;
+                }
+                initiativePlayerIndex = activePlayerIndex;
+                passedSinceLastAction.add(active.username);
+                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
+                        + active.username + " took INITIATIVE (auto-passes for the rest of this round and goes first next round).");
+            }
+        }
+
+        enterTurnEnd();
+    }
+
+    private void enterTurnStart() {
+        if (isMatchAborted() || players.isEmpty()) {
+            return;
+        }
+        turnStep = TurnStep.START;
+        PlayerInstance active = getCurrentPlayer();
+
+        if (roundStartPending) {
+            roundStartPending = false;
+            transport.sendToAll("ACTION [Round " + roundNumber + "]: Round Start.");
+            // TODO: Fire ROUND_START triggers across players.
+            if (isMatchAborted()) {
+                return;
+            }
+        }
+
+        transport.sendToAll("ACTION [Round " + roundNumber + "]: " + active.username + "'s turn — START.");
+        // TODO: Fire TURN_START triggers for active player / permanents.
+        if (isMatchAborted()) {
+            return;
+        }
+
+        enterTurnPlay();
+    }
+
+    private void enterTurnPlay() {
+        if (isMatchAborted() || players.isEmpty()) {
+            return;
+        }
+        turnStep = TurnStep.PLAY;
+        PlayerInstance active = getCurrentPlayer();
+
+        String initLine = initiativePlayerIndex == null
+                ? "  5) Take initiative (auto-pass rest of round; go first next round)"
+                : "  5) Take initiative [taken by " + players.get(initiativePlayerIndex).username + "]";
+
+        transport.sendToPlayer(active.username,
+                "ACTION [Round " + roundNumber + "]: Your turn (PLAY). Choose an action:\n"
+                        + "  1) Play a card\n"
+                        + "  2) Attack\n"
+                        + "  3) Use a card (activated ability)\n"
+                        + "  4) Pass the turn\n"
+                        + initLine + "\n"
+                        + "Reply with '#action <1-5>'.");
+
+        for (PlayerInstance player : players) {
+            if (player != active) {
+                transport.sendToPlayer(player.username,
+                        "ACTION [Round " + roundNumber + "]: " + active.username + "'s turn (PLAY).");
+            }
+        }
+    }
+
+    private void enterTurnEnd() {
+        if (isMatchAborted() || players.isEmpty()) {
+            return;
+        }
+        turnStep = TurnStep.END;
+        PlayerInstance active = getCurrentPlayer();
+
+        transport.sendToAll("ACTION [Round " + roundNumber + "]: " + active.username + "'s turn — END.");
+
+        // 1. Check deaths before remaining triggers fire.
+        // TODO: Resolve dead cards (board -> discard) and player deaths.
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
+            return;
+        }
+
+        // 2. Fire end-of-turn triggers.
+        // TODO: Fire TURN_END triggers for active player / permanents.
+        if (isMatchAborted()) {
+            return;
+        }
+
+        // 3. Expire END_OF_TURN modifiers and re-check deaths.
+        // TODO: Resolve dead cards, remove END_OF_TURN modifiers, re-check deaths.
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
+            return;
+        }
+
+        // 4. If every alive player passed, finish the round and move to REGROUP.
+        if (allAlivePlayersPassed()) {
+            finishRoundAndEnterRegroup();
+            return;
+        }
+
+        // 5. Advance to the next alive player (auto-passing anyone who took initiative).
+        advanceToNextTurnOrRegroup();
+    }
+
+    private void advanceToNextTurnOrRegroup() {
+        while (!isMatchAborted() && !players.isEmpty()) {
+            int nextAlive = findNextAlivePlayerIndex(activePlayerIndex);
+            if (nextAlive < 0) {
+                enterEnd(null);
+                return;
+            }
+            activePlayerIndex = nextAlive;
+
+            if (hasTakenInitiative(activePlayerIndex)) {
+                PlayerInstance autoPasser = getCurrentPlayer();
+                passedSinceLastAction.add(autoPasser.username);
+                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
+                        + autoPasser.username + " automatically passes (took initiative).");
+                if (allAlivePlayersPassed()) {
+                    finishRoundAndEnterRegroup();
+                    return;
+                }
+                continue;
+            }
+
+            enterTurnStart();
+            return;
+        }
+    }
+
+    private void finishRoundAndEnterRegroup() {
+        if (isMatchAborted() || players.isEmpty()) {
+            return;
+        }
+        turnStep = TurnStep.END;
+
+        // TODO: Fire ROUND_END triggers across players.
+        if (isMatchAborted()) {
+            return;
+        }
+
+        // TODO: Resolve dead cards, remove END_OF_ROUND modifiers, re-check deaths.
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
+            return;
+        }
+
+        enterRegroup();
+    }
+
+    // --- State 5: REGROUP ----------------------------------------------------
+
+    private void enterRegroup() {
+        if (isMatchAborted() || players.isEmpty()) {
+            return;
+        }
+        state = REGROUP;
+        turnStep = null;
+
+        transport.sendToAll("REGROUP [Round " + roundNumber + "]: All players passed — entering regroup phase.");
+        // TODO: Regroup steps (untap permanents, draw, refresh/gain resources, etc.).
+
+        int nextStarter = resolveNextRoundStartIndex();
+        if (nextStarter < 0) {
+            enterEnd(null);
+            return;
+        }
+
+        boolean keptByInitiative = initiativePlayerIndex != null && initiativePlayerIndex == nextStarter;
+        roundStartPlayerIndex = nextStarter;
+        activePlayerIndex = nextStarter;
+        initiativePlayerIndex = null;
+        passedSinceLastAction.clear();
+        roundNumber++;
+        roundStartPending = true;
+
+        transport.sendToAll("REGROUP: Next action phase (Round " + roundNumber + ") starts with "
+                + getCurrentPlayer().username
+                + (keptByInitiative ? " (via initiative)." : "."));
+
+        state = ACTION;
+        enterTurnStart();
+    }
+
+    // --- State 6: END --------------------------------------------------------
+
+    private void enterEnd(PlayerInstance winner) {
+        state = END;
+        turnStep = null;
+        if (winner == null) {
+            transport.sendToAll("END: Match over — it's a draw!");
+        } else {
+            transport.sendToAll("END: Match over! Winner: " + winner.username);
+        }
+    }
+
+    private void handleEnd(MatchEvent event) {
+        if (event instanceof MatchEvent.ChooseAction a) {
+            transport.sendToPlayer(a.username(), "END: The match has already ended.");
+        }
+    }
+
+    // --- Turn / match-end helpers --------------------------------------------
+
+    private boolean isMatchAborted() {
+        synchronized (targetLock) {
+            return !isRunning || Thread.currentThread().isInterrupted() || !abortedPlayers.isEmpty();
+        }
+    }
+
+    private PlayerInstance getCurrentPlayer() {
+        return players.get(activePlayerIndex);
+    }
+
+    private boolean isCurrentTurnPlayer(String username) {
+        return username != null
+                && !players.isEmpty()
+                && getCurrentPlayer().username.equals(username);
+    }
+
+    private boolean hasTakenInitiative(int playerIndex) {
+        return initiativePlayerIndex != null && initiativePlayerIndex == playerIndex;
+    }
+
+    private boolean allAlivePlayersPassed() {
+        int aliveCount = 0;
+        for (PlayerInstance player : players) {
+            if (isPlayerAlive(player)) {
+                aliveCount++;
+                if (!passedSinceLastAction.contains(player.username)) {
+                    return false;
+                }
+            }
+        }
+        return aliveCount > 0;
+    }
+
+    private int resolveNextRoundStartIndex() {
+        if (initiativePlayerIndex != null) {
+            if (initiativePlayerIndex < players.size() && isPlayerAlive(players.get(initiativePlayerIndex))) {
+                return initiativePlayerIndex;
+            }
+            int nextAfterInit = findNextAlivePlayerIndex(initiativePlayerIndex);
+            if (nextAfterInit >= 0) {
+                return nextAfterInit;
+            }
+        }
+        if (roundStartPlayerIndex < players.size() && isPlayerAlive(players.get(roundStartPlayerIndex))) {
+            return roundStartPlayerIndex;
+        }
+        return findNextAlivePlayerIndex(roundStartPlayerIndex);
+    }
+
+    private boolean checkAndHandleMatchEnd() {
+        List<PlayerInstance> alive = new ArrayList<>();
+        for (PlayerInstance player : players) {
+            if (isPlayerAlive(player)) {
+                alive.add(player);
+            }
+        }
+        if (alive.size() <= 1) {
+            PlayerInstance winner = alive.isEmpty() ? null : alive.getFirst();
+            enterEnd(winner);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isPlayerAlive(PlayerInstance player) {
+        return player != null && player.hp > 0;
+    }
+
+    private int findNextAlivePlayerIndex(int currentIndex) {
+        int count = players.size();
+        for (int offset = 1; offset <= count; offset++) {
+            int candidate = (currentIndex + offset) % count;
+            if (isPlayerAlive(players.get(candidate))) {
+                return candidate;
+            }
+        }
+        return -1;
     }
 
     // --- Target Resolution ---------------------------------------------------

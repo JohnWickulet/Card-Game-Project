@@ -141,6 +141,25 @@ public class EchoServer extends AbstractServer implements MatchTransport
           return;
       }
 
+      if (trimmedMsg.equalsIgnoreCase("#action")) {
+          sendSafely(client, "ACTION: Usage is '#action <1-5>'.");
+          return;
+      }
+      if (trimmedMsg.length() > 8 && trimmedMsg.substring(0, 8).equalsIgnoreCase("#action ")) {
+          TurnAction action = parseTurnAction(trimmedMsg.substring(8).trim());
+          if (action == null) {
+              sendSafely(client,
+                      "ACTION: Invalid action. Use '#action <1-5>' (1=play, 2=attack, 3=use, 4=pass, 5=initiative).");
+              return;
+          }
+          manager.submitEvent(new MatchEvent.ChooseAction(sender, action));
+          return;
+      }
+      if (trimmedMsg.equalsIgnoreCase("#endturn") || trimmedMsg.equalsIgnoreCase("#pass")) {
+          manager.submitEvent(new MatchEvent.ChooseAction(sender, TurnAction.PASS));
+          return;
+      }
+
       System.out.println("Message received: " + actualMsg + " from " + sender);
       this.sendToAll(sender + ": " + actualMsg);
   }
@@ -181,6 +200,18 @@ public class EchoServer extends AbstractServer implements MatchTransport
     } else if (msg.startsWith("#getport"))
         System.out.println(this.getPort());
   }
+
+  // Helper function for the turn actions
+    private TurnAction parseTurnAction(String raw) {
+        return switch (raw.toLowerCase()) {
+            case "1", "play", "play_card" -> TurnAction.PLAY_CARD;
+            case "2", "attack" -> TurnAction.ATTACK;
+            case "3", "use", "use_ability", "ability" -> TurnAction.USE_ABILITY;
+            case "4", "pass", "endturn" -> TurnAction.PASS;
+            case "5", "initiative", "take_initiative" -> TurnAction.TAKE_INITIATIVE;
+            default -> null;
+        };
+    }
 
     @Override
     protected void serverStopped()

@@ -48,7 +48,7 @@ public class AbilityUtils {
 
                 case "SACRIFICE": // can only be done on other cards; since list is not empty the player chose to discard
                     for (Object target : targets)
-                        ((CardInstance) target).discardCard();
+                        ((PermanentInstance) target).discardCard();
                     break;
 
                 case "MILL": // can only be done on other players
@@ -97,9 +97,9 @@ public class AbilityUtils {
 
                 case "EXILE":
                     Object first = targets.getFirst();
-                    if (first instanceof CardInstance) {
+                    if (first instanceof PermanentInstance) {
                         for (Object target : targets) {
-                            ((CardInstance) target).exileCard();
+                            ((PermanentInstance) target).exileCard();
                         }
                     } else if (first instanceof PlayerInstance) {
                         isSuccessful = false;

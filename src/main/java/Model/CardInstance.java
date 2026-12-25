@@ -19,13 +19,5 @@ public abstract class CardInstance {
 
     public void setZone(Zone zone) { this.zone = zone; }
 
-    public void discardCard() throws IllegalArgumentException {
-        this.owner.discardPermanent(this);
-    }
-
-    public void exileCard() throws IllegalArgumentException {
-        this.owner.exilePermanent(this);
-    }
-
     public PlayerInstance getOwner() { return owner; }
 }

@@ -17,4 +17,12 @@ public abstract class PermanentInstance extends CardInstance {
     public void untap() {
         isTapped = false;
     }
+
+    public void discardCard() throws IllegalArgumentException {
+        this.owner.discardPermanent(this);
+    }
+
+    public void exileCard() throws IllegalArgumentException {
+        this.owner.exilePermanent(this);
+    }
 }
