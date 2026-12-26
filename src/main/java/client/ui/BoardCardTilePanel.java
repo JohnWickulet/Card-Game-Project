@@ -29,10 +29,19 @@ public class BoardCardTilePanel extends JPanel {
 
     private static final Map<String, BufferedImage> ART_CACHE = new HashMap<>();
 
+    public enum TargetState { NONE, LEGAL_TARGET, SELECTED_TARGET }
+
     private final BoardCardView boardCard;
     private final boolean opponentSide;
     private final Color frameAccent;
     private boolean hovered = false;
+    private TargetState targetState = TargetState.NONE;
+
+    // 60fps enter-the-board slam animation
+    private double enterProgress = 1.0;
+    private long enterStartNanos = 0L;
+    private javax.swing.Timer enterTimer = null;
+    private static final double ENTER_DURATION_MS = 340.0;
 
     public BoardCardTilePanel(
             BoardCardView boardCard,
@@ -73,61 +82,196 @@ public class BoardCardTilePanel extends JPanel {
         });
     }
 
+    public BoardCardView getBoardCard() {
+        return boardCard;
+    }
+
+    public void setTargetState(TargetState state) {
+        this.targetState = (state != null) ? state : TargetState.NONE;
+        if (this.targetState == TargetState.LEGAL_TARGET || this.targetState == TargetState.SELECTED_TARGET) {
+            setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
+        } else {
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
+        repaint();
+    }
+
+    /**
+     * Plays a crisp 60fps drop-in / materialize animation when this permanent enters the board.
+     */
+    public void playEntranceAnimation() {
+        enterProgress = 0.0;
+        enterStartNanos = System.nanoTime();
+        if (enterTimer == null) {
+            enterTimer = new javax.swing.Timer(16, e -> {
+                double elapsedMs = (System.nanoTime() - enterStartNanos) / 1_000_000.0;
+                enterProgress = Math.min(1.0, elapsedMs / ENTER_DURATION_MS);
+                repaint();
+                if (enterProgress >= 1.0) {
+                    enterTimer.stop();
+                }
+            });
+        }
+        enterTimer.restart();
+        repaint();
+    }
+
+    @Override
+    public void removeNotify() {
+        if (enterTimer != null && enterTimer.isRunning()) {
+            enterTimer.stop();
+        }
+        super.removeNotify();
+    }
+
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
         Graphics2D g2 = (Graphics2D) g.create();
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
 
         int w = getWidth();
         int h = getHeight();
+
+        // Apply smooth ease-out slam transform & fade while entering play
+        double flashAlpha = 0.0;
+        if (enterProgress < 1.0) {
+            double t = enterProgress;
+            // Ease-out back curve (drops in slightly enlarged, settles crisply onto board)
+            double inv = 1.0 - t;
+            double easeOut = 1.0 - inv * inv * inv;
+            double scale = 1.24 - 0.24 * easeOut;
+            if (t > 0.65) {
+                // Subtle micro-settle cushion near impact
+                double bounce = Math.sin(((t - 0.65) / 0.35) * Math.PI);
+                scale -= 0.025 * bounce;
+            }
+            double yOffset = (opponentSide ? 14.0 : -14.0) * (1.0 - easeOut);
+            float alpha = (float) Math.min(1.0, 0.2 + 0.8 * Math.min(1.0, t / 0.35));
+            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
+            g2.translate(w / 2.0, h / 2.0 + yOffset);
+            g2.scale(scale, scale);
+            g2.translate(-w / 2.0, -h / 2.0);
+
+            // Brief bright landing sheen peaking around t = 0.32 then fading cleanly
+            flashAlpha = (t < 0.32) ? (t / 0.32) : Math.max(0.0, 1.0 - (t - 0.32) / 0.68);
+        }
         int padX = 5;
-        int padY = 10; // leaves room for overlapping Power/HP & Keyword crest badges
+        int padY = 7; // leaves room for targeting glow & keyword crest
         int frameW = w - padX * 2;
         int frameH = h - padY * 2;
-        int arc = 12;
+        int arc = 10;
+        int inset = 4;
 
-        // 1. Soft drop shadow
-        g2.setColor(new Color(0, 0, 0, hovered ? 160 : 110));
-        g2.fill(new RoundRectangle2D.Float(padX + 2, padY + 4, frameW, frameH, arc, arc));
+        CardDefinition card = boardCard.card();
+        boolean isUnit = (card instanceof UnitDefinition);
+        int statsBandH = isUnit ? Math.max(24, (int) Math.round(frameH * 0.28)) : 0;
+
+        // 1. Soft drop shadow (or targeting halo!)
+        if (targetState == TargetState.SELECTED_TARGET) {
+            g2.setColor(new Color(250, 204, 21, 95));
+            g2.setStroke(new BasicStroke(8f));
+            g2.draw(new RoundRectangle2D.Float(padX, padY, frameW, frameH, arc, arc));
+            g2.setColor(new Color(74, 222, 128, 175));
+            g2.setStroke(new BasicStroke(4f));
+            g2.draw(new RoundRectangle2D.Float(padX, padY, frameW, frameH, arc, arc));
+        } else if (targetState == TargetState.LEGAL_TARGET) {
+            g2.setColor(new Color(56, 189, 248, hovered ? 120 : 75));
+            g2.setStroke(new BasicStroke(hovered ? 8f : 6f));
+            g2.draw(new RoundRectangle2D.Float(padX, padY, frameW, frameH, arc, arc));
+        } else {
+            g2.setColor(new Color(0, 0, 0, hovered ? 160 : 110));
+            g2.fill(new RoundRectangle2D.Float(padX + 2, padY + 4, frameW, frameH, arc, arc));
+        }
 
         // 2. Outer metallic frame (gold for Champions, purple for Artifacts, silver-slate for Units)
         RoundRectangle2D outer = new RoundRectangle2D.Float(padX, padY, frameW, frameH, arc, arc);
         g2.setPaint(buildFramePaint(padX, padY, frameW, frameH));
         g2.fill(outer);
 
-        // 3. Full-bleed inner artwork window
-        int inset = 4;
-        RoundRectangle2D artClip = new RoundRectangle2D.Float(
-                padX + inset, padY + inset, frameW - inset * 2f, frameH - inset * 2f, 8, 8);
+        // Subtle metallic header/footer inlay for the stats bar (distinct from the artwork!)
+        if (isUnit) {
+            Graphics2D bandG = (Graphics2D) g2.create();
+            bandG.clip(outer);
+            int bandY = opponentSide ? (padY + frameH - statsBandH) : padY;
+            bandG.setPaint(buildStatsBandPaint(padX, bandY, frameW, statsBandH));
+            bandG.fillRect(padX, bandY, frameW, statsBandH);
+            bandG.dispose();
+        }
+
+        // 3. Dedicated inner artwork window (strictly separated from the stats band!)
+        int artX = padX + inset;
+        int artW = frameW - inset * 2;
+        int artY;
+        int artH;
+        if (!isUnit) {
+            artY = padY + inset;
+            artH = frameH - inset * 2;
+        } else if (opponentSide) {
+            // Opponent: artwork on top, stats band on bottom (facing battle line)
+            artY = padY + inset;
+            artH = Math.max(16, frameH - statsBandH - inset - 3);
+        } else {
+            // Your unit: stats band on top (facing battle line), artwork below
+            artY = padY + statsBandH + 3;
+            artH = Math.max(16, (padY + frameH - inset) - artY);
+        }
+
+        RoundRectangle2D artClip = new RoundRectangle2D.Float(artX, artY, artW, artH, 6, 6);
         Graphics2D artG = (Graphics2D) g2.create();
         artG.clip(artClip);
-        drawArtCover(artG, padX + inset, padY + inset, frameW - inset * 2, frameH - inset * 2);
+        drawArtCover(artG, artX, artY, artW, artH);
         artG.dispose();
 
-        // Dark inner bevel line
-        g2.setColor(new Color(10, 15, 28, 210));
-        g2.setStroke(new BasicStroke(1.5f));
+        // Crisp dark recessed bevel around the artwork window
+        g2.setColor(new Color(10, 14, 24, 235));
+        g2.setStroke(new BasicStroke(1.8f));
         g2.draw(artClip);
 
-        // Hover / border highlight
-        g2.setColor(hovered ? Color.WHITE : frameAccent);
-        g2.setStroke(new BasicStroke(hovered ? 2.2f : 1.3f));
-        g2.draw(outer);
+        // Distinct metallic ridge separating the stats header/footer from the artwork!
+        if (isUnit) {
+            int divY = opponentSide ? (padY + frameH - statsBandH) : (padY + statsBandH);
+            Color highlight = (card instanceof ChampionDefinition)
+                    ? new Color(253, 224, 130, 210)
+                    : new Color(216, 224, 236, 185);
+
+            g2.setStroke(new BasicStroke(2.2f));
+            g2.setColor(new Color(12, 16, 28, 240));
+            g2.drawLine(padX + 2, divY, padX + frameW - 2, divY);
+
+            g2.setStroke(new BasicStroke(1.2f));
+            g2.setColor(highlight);
+            int ridgeY = opponentSide ? (divY + 1) : (divY - 1);
+            g2.drawLine(padX + 3, ridgeY, padX + frameW - 3, ridgeY);
+        }
+
+        // Hover / targeting / outer border highlight
+        if (targetState == TargetState.SELECTED_TARGET) {
+            g2.setColor(new Color(250, 204, 21));
+            g2.setStroke(new BasicStroke(2.8f));
+            g2.draw(outer);
+        } else if (targetState == TargetState.LEGAL_TARGET) {
+            g2.setColor(hovered ? new Color(165, 243, 252) : new Color(56, 189, 248));
+            g2.setStroke(new BasicStroke(hovered ? 2.6f : 2.0f));
+            g2.draw(outer);
+        } else {
+            g2.setColor(hovered ? Color.WHITE : frameAccent);
+            g2.setStroke(new BasicStroke(hovered ? 2.2f : 1.4f));
+            g2.draw(outer);
+        }
 
         // 4. Exhausted dim overlay
         if (boardCard.exhausted()) {
-            g2.setColor(new Color(10, 15, 28, 130));
+            g2.setColor(new Color(10, 15, 28, 135));
             g2.fill(artClip);
             g2.setFont(new Font("SansSerif", Font.BOLD, 10));
             g2.setColor(UiTheme.ACCENT_GOLD);
-            drawCenteredString(g2, "EXHAUSTED", padX, padY + frameH / 2 - 8, frameW, 16);
+            drawCenteredString(g2, "EXHAUSTED", artX, artY + artH / 2 - 8, artW, 16);
         }
 
-        // 5. Paired Power | Health badges (facing center battle line, just like LoR!)
-        CardDefinition card = boardCard.card();
+        // 5. Paired Power | Health badges seated cleanly inside the dedicated stats band
         if (card instanceof UnitDefinition unit) {
             int basePower = unit.getPower();
             int baseHealth = unit.getHealth();
@@ -140,26 +284,47 @@ public class BoardCardTilePanel extends JPanel {
             Color healthColor = shownHealth < maxHp ? new Color(248, 113, 113)
                     : (shownHealth > baseHealth ? new Color(74, 222, 128) : Color.WHITE);
 
-            int statW = 30;
-            int statH = 24;
+            int statH = Math.max(19, statsBandH - 5);
+            int statW = Math.max(26, Math.min(34, (frameW - 18) / 2));
             int pairGap = 3;
             int pairW = statW * 2 + pairGap;
-            int pairX = (w - pairW) / 2;
-            // Opponent's stats sit on bottom edge; your stats sit on top edge (facing the middle)
-            int statY = opponentSide ? (padY + frameH - statH + 6) : (padY - 6);
+            int pairX = padX + (frameW - pairW) / 2;
+            int bandY = opponentSide ? (padY + frameH - statsBandH) : padY;
+            int statY = bandY + (statsBandH - statH) / 2;
 
             drawStatBox(g2, pairX, statY, statW, statH, new Color(180, 95, 16), String.valueOf(shownPower), powerColor);
             drawStatBox(g2, pairX + statW + pairGap, statY, statW, statH, new Color(165, 29, 36), String.valueOf(shownHealth), healthColor);
 
-            // 6. Keyword Symbols tray along the opposite edge
-            Set<String> keywords = unit.getKeywords();
-            if (keywords != null && !keywords.isEmpty()) {
-                int kwY = opponentSide ? (padY - 7) : (padY + frameH - 16);
+            // 6. Keyword Symbols tray along the opposite outer rim (away from stats)
+            Set<String> keywords = new LinkedHashSet<>();
+            if (unit.getKeywords() != null) keywords.addAll(unit.getKeywords());
+            if (boardCard.extraKeywords() != null) keywords.addAll(boardCard.extraKeywords());
+            if (!keywords.isEmpty()) {
+                int kwY = opponentSide ? (padY - 5) : (padY + frameH - 16);
                 drawKeywordSymbolsTray(g2, keywords, w / 2, kwY);
             }
         }
 
+        // 7. Landing impact sheen when freshly played onto the board
+        if (flashAlpha > 0.01) {
+            int a = (int) Math.round(135 * flashAlpha);
+            Color glow = (card instanceof ChampionDefinition)
+                    ? new Color(253, 224, 71, a)
+                    : (card.getCardType() == CardType.ARTIFACT
+                        ? new Color(192, 132, 252, a)
+                        : new Color(125, 211, 252, a));
+            g2.setColor(glow);
+            g2.fill(outer);
+        }
+
         g2.dispose();
+    }
+
+    private Paint buildStatsBandPaint(int x, int y, int w, int h) {
+        if (boardCard.card() instanceof ChampionDefinition) {
+            return new GradientPaint(x, y, new Color(118, 86, 30), x, y + h, new Color(68, 48, 18));
+        }
+        return new GradientPaint(x, y, new Color(84, 94, 112), x, y + h, new Color(46, 54, 68));
     }
 
     private Paint buildFramePaint(int x, int y, int w, int h) {
@@ -179,7 +344,10 @@ public class BoardCardTilePanel extends JPanel {
             double boxRatio = (double) w / h;
             int drawW = (imgRatio > boxRatio) ? (int) Math.round(h * imgRatio) : w;
             int drawH = (imgRatio > boxRatio) ? h : (int) Math.round(w / imgRatio);
-            g2.drawImage(img, x + (w - drawW) / 2, y + (h - drawH) / 2, drawW, drawH, null);
+            int drawX = x + (w - drawW) / 2;
+            // Anchor near the top (~6% down) so the upper focal art (faces / Barad-Dur's Eye) sits dead-center!
+            int drawY = y + (int) Math.round((h - drawH) * 0.06);
+            g2.drawImage(img, drawX, drawY, drawW, drawH, null);
         } else {
             g2.setPaint(new GradientPaint(x, y, frameAccent.darker(), x, y + h, UiTheme.BG_DARK));
             g2.fillRect(x, y, w, h);
@@ -197,7 +365,7 @@ public class BoardCardTilePanel extends JPanel {
         g2.setStroke(new BasicStroke(1.4f));
         g2.draw(box);
 
-        g2.setFont(new Font("SansSerif", Font.BOLD, 14));
+        g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(12, Math.min(15, h - 6))));
         g2.setColor(fg);
         drawCenteredString(g2, text, x, y, w, h);
     }
@@ -235,7 +403,7 @@ public class BoardCardTilePanel extends JPanel {
         int r = s / 2 - 2;
 
         switch (key) {
-            case "GUARD", "TAUNT", "BARRIER" -> {
+            case "GUARD", "SENTINEL", "TAUNT", "BARRIER" -> {
                 // Shield crest
                 g2.setColor(new Color(226, 232, 240));
                 Polygon shield = new Polygon(
@@ -256,7 +424,7 @@ public class BoardCardTilePanel extends JPanel {
                 g2.fillPolygon(bolt);
             }
             case "OVERWHELM", "TRAMPLE" -> {
-                // Bold orange impact diamond/axe
+                // Bold orange impact diamond
                 g2.setColor(new Color(249, 115, 22));
                 Polygon axe = new Polygon(
                         new int[]{cx, cx + r, cx, cx - r},
@@ -265,11 +433,60 @@ public class BoardCardTilePanel extends JPanel {
                 );
                 g2.fillPolygon(axe);
             }
-            case "REGENERATION", "LIFESTEAL" -> {
-                // Emerald cross / heal
+            case "LIFELINK", "REGENERATION", "LIFESTEAL" -> {
+                // Emerald heal cross
                 g2.setColor(new Color(74, 222, 128));
                 g2.fillRect(cx - 2, cy - r, 4, r * 2);
                 g2.fillRect(cx - r, cy - 2, r * 2, 4);
+            }
+            case "DEATHTOUCH" -> {
+                // Venomous purple-green skull/droplet
+                g2.setColor(new Color(192, 132, 252));
+                g2.fillOval(cx - r + 1, cy - r + 2, (r - 1) * 2, (r - 1) * 2);
+                g2.setColor(new Color(15, 23, 42));
+                g2.fillOval(cx - 3, cy - 1, 2, 2);
+                g2.fillOval(cx + 1, cy - 1, 2, 2);
+            }
+            case "FIRST_STRIKE" -> {
+                // Single crisp golden chevron/spear
+                g2.setColor(new Color(250, 204, 21));
+                Polygon spear = new Polygon(
+                        new int[]{cx + r, cx - r + 1, cx - 2, cx - r + 1},
+                        new int[]{cy, cy - r + 1, cy, cy + r - 1},
+                        4
+                );
+                g2.fillPolygon(spear);
+            }
+            case "DOUBLE_STRIKE" -> {
+                // Twin golden chevrons
+                g2.setColor(new Color(250, 204, 21));
+                g2.setStroke(new BasicStroke(2f));
+                g2.drawPolyline(new int[]{cx - r, cx - 1, cx - r}, new int[]{cy - r + 2, cy, cy + r - 2}, 3);
+                g2.drawPolyline(new int[]{cx, cx + r, cx}, new int[]{cy - r + 2, cy, cy + r - 2}, 3);
+            }
+            case "FLYING" -> {
+                // Sky-blue wings
+                g2.setColor(new Color(125, 211, 252));
+                Polygon wings = new Polygon(
+                        new int[]{cx - r, cx - 2, cx, cx + 2, cx + r, cx + 2, cx, cx - 2},
+                        new int[]{cy - r + 2, cy - 1, cy - 3, cy - 1, cy - r + 2, cy + r - 2, cy + 1, cy + r - 2},
+                        8
+                );
+                g2.fillPolygon(wings);
+            }
+            case "REACH" -> {
+                // Upward bow/arrow arc
+                g2.setColor(new Color(163, 230, 53));
+                g2.setStroke(new BasicStroke(1.8f));
+                g2.drawLine(cx, cy + r, cx, cy - r);
+                g2.drawPolyline(new int[]{cx - r + 2, cx, cx + r - 2}, new int[]{cy - 1, cy - r, cy - 1}, 3);
+            }
+            case "SABOTEUR" -> {
+                // Crimson dagger / stealth slash
+                g2.setColor(new Color(248, 113, 113));
+                g2.setStroke(new BasicStroke(2.2f));
+                g2.drawLine(cx - r + 1, cy + r - 1, cx + r - 1, cy - r + 1);
+                g2.drawLine(cx - 2, cy - 2, cx + 2, cy + 2);
             }
             default -> {
                 // Fallback: golden badge with keyword's first letter

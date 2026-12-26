@@ -50,7 +50,7 @@ public class AbilityUtils {
                 case "HEAL":
                     for (Object target : targets)
                         if (target instanceof PlayerInstance)
-                            ((PlayerInstance) target).hp = Math.min(effect.amount() + ((PlayerInstance) target).hp, 30);
+                            ((PlayerInstance) target).hp = Math.min(effect.amount() + ((PlayerInstance) target).hp, 40);
                         else if (target instanceof UnitInstance)
                             ((UnitInstance) target).health = Math.min(effect.amount() + ((UnitInstance) target).health, ((UnitInstance) target).getMaxHp());
                     break;

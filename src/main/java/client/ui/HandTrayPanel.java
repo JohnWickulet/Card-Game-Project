@@ -14,25 +14,34 @@ import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.BiConsumer;
 
 /**
- * Animated LoR-style Hand Tray:
+ * Animated LoR-style Hand Tray with Drag-to-Play:
  * - Compact & tucked low when not hovered so the board stays spacious.
  * - Smoothly expands & fans out on hover (60fps eased animation).
- * - Hovered card rises straight to full size with a playable green glow if affordable.
- * - Left-click plays the card (if able); right-click opens CardPreviewOverlay.
+ * - Playable cards have a luminous blue outline.
+ * - Drag a playable card onto the battlefield to play (or trigger target confirmation).
+ * - Right-click any card to open CardPreviewOverlay.
  */
 public class HandTrayPanel extends JComponent {
+
+    public interface CardDragListener {
+        void onDragStart(int handIndex, CardDefinition card, BufferedImage snapshot, Point screenPoint);
+        void onDragMove(Point screenPoint);
+        void onDragEnd(Point screenPoint);
+        void onDragCancel();
+        void onPlayHint(String message);
+    }
 
     private static final int CARD_W = 190;
     private static final int CARD_H = 275;
     private static final int COLLAPSED_BAR_H = 115;
+    private static final int DRAG_THRESHOLD_PX = 6;
 
     private record HandEntry(CardDefinition card, BufferedImage snapshot) {}
 
     private final CardRegistry registry;
-    private final BiConsumer<Integer, CardDefinition> onPlayCard;
+    private final CardDragListener dragListener;
 
     private final List<HandEntry> entries = new ArrayList<>();
     private final List<AffineTransform> cardTransforms = new ArrayList<>();
@@ -45,9 +54,16 @@ public class HandTrayPanel extends JComponent {
     private double expandProgress = 0.0; // 0.0 = compact/tucked, 1.0 = expanded fan
     private final javax.swing.Timer animTimer;
 
-    public HandTrayPanel(CardRegistry registry, BiConsumer<Integer, CardDefinition> onPlayCard) {
+    // Drag & pending-target state
+    private int pressedIndex = -1;
+    private Point pressPoint = null;
+    private boolean dragging = false;
+    private int hiddenIndex = -1; // hidden while dragged or awaiting target confirmation
+    private boolean interactionLocked = false; // true while confirming a target on board
+
+    public HandTrayPanel(CardRegistry registry, CardDragListener dragListener) {
         this.registry = registry;
-        this.onPlayCard = onPlayCard;
+        this.dragListener = dragListener;
 
         setOpaque(false);
 
@@ -56,12 +72,18 @@ public class HandTrayPanel extends JComponent {
         MouseAdapter mouse = new MouseAdapter() {
             @Override
             public void mouseEntered(MouseEvent e) {
+                if (interactionLocked || dragging) return;
                 setTrayHovered(true);
                 updateHoverIndex(e.getPoint());
             }
 
             @Override
             public void mouseExited(MouseEvent e) {
+                if (dragging) {
+                    // Tuck hand down once card is lifted out onto the battlefield
+                    setTrayHovered(false);
+                    return;
+                }
                 // Keep the hand in its current expanded state while CardPreviewOverlay is open
                 JRootPane root = SwingUtilities.getRootPane(HandTrayPanel.this);
                 if (root != null && root.getGlassPane() instanceof CardPreviewOverlay && root.getGlassPane().isVisible()) {
@@ -76,22 +98,109 @@ public class HandTrayPanel extends JComponent {
 
             @Override
             public void mouseMoved(MouseEvent e) {
+                if (interactionLocked || dragging) return;
                 if (!trayHovered) setTrayHovered(true);
                 updateHoverIndex(e.getPoint());
             }
 
             @Override
             public void mousePressed(MouseEvent e) {
-                int idx = findCardAt(e.getPoint());
-                if (idx < 0 || idx >= entries.size()) return;
-                CardDefinition card = entries.get(idx).card();
+                if (interactionLocked) return;
+
+                if (SwingUtilities.isRightMouseButton(e)) {
+                    if (dragging) {
+                        cancelActiveDrag();
+                        return;
+                    }
+                    int idx = findCardAt(e.getPoint());
+                    if (idx >= 0 && idx < entries.size()) {
+                        CardPreviewOverlay.show(HandTrayPanel.this, entries.get(idx).card(), registry);
+                    }
+                    return;
+                }
 
                 if (SwingUtilities.isLeftMouseButton(e)) {
-                    if (onPlayCard != null) {
-                        onPlayCard.accept(idx, card);
+                    int idx = findCardAt(e.getPoint());
+                    if (idx >= 0 && idx < entries.size()) {
+                        pressedIndex = idx;
+                        pressPoint = e.getPoint();
                     }
-                } else if (SwingUtilities.isRightMouseButton(e)) {
-                    CardPreviewOverlay.show(HandTrayPanel.this, card, registry);
+                }
+            }
+
+            @Override
+            public void mouseDragged(MouseEvent e) {
+                if (interactionLocked) return;
+
+                if (dragging) {
+                    if (dragListener != null) {
+                        dragListener.onDragMove(e.getLocationOnScreen());
+                    }
+                    return;
+                }
+
+                if (pressedIndex >= 0 && pressedIndex < entries.size() && pressPoint != null) {
+                    if (e.getPoint().distance(pressPoint) >= DRAG_THRESHOLD_PX) {
+                        HandEntry entry = entries.get(pressedIndex);
+                        CardDefinition card = entry.card();
+                        if (!canAct) {
+                            if (dragListener != null) {
+                                dragListener.onPlayHint("Wait for your turn to play cards.");
+                            }
+                            pressedIndex = -1;
+                            pressPoint = null;
+                            return;
+                        }
+                        if (card.getCost() > availableResources) {
+                            if (dragListener != null) {
+                                dragListener.onPlayHint("Not enough resources for " + card.getName()
+                                        + " (costs " + card.getCost() + ", have " + availableResources + ").");
+                            }
+                            pressedIndex = -1;
+                            pressPoint = null;
+                            return;
+                        }
+
+                        dragging = true;
+                        hiddenIndex = pressedIndex;
+                        hoveredIndex = -1;
+                        setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+                        repaint();
+                        if (dragListener != null) {
+                            dragListener.onDragStart(pressedIndex, card, entry.snapshot(), e.getLocationOnScreen());
+                        }
+                    }
+                }
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                if (dragging && SwingUtilities.isLeftMouseButton(e)) {
+                    dragging = false;
+                    pressedIndex = -1;
+                    pressPoint = null;
+                    setCursor(Cursor.getDefaultCursor());
+                    if (dragListener != null) {
+                        dragListener.onDragEnd(e.getLocationOnScreen());
+                    }
+                    repaint();
+                    return;
+                }
+
+                if (pressedIndex >= 0 && pressedIndex < entries.size() && SwingUtilities.isLeftMouseButton(e)) {
+                    CardDefinition card = entries.get(pressedIndex).card();
+                    pressedIndex = -1;
+                    pressPoint = null;
+                    if (dragListener != null) {
+                        if (canAct && card.getCost() <= availableResources) {
+                            dragListener.onPlayHint("Drag " + card.getName() + " onto the battlefield to play.");
+                        } else if (!canAct) {
+                            dragListener.onPlayHint("Wait for your turn to play cards.");
+                        } else {
+                            dragListener.onPlayHint("Not enough resources for " + card.getName()
+                                    + " (costs " + card.getCost() + ", have " + availableResources + ").");
+                        }
+                    }
                 }
             }
         };
@@ -108,10 +217,39 @@ public class HandTrayPanel extends JComponent {
                 entries.add(new HandEntry(card, renderSnapshot(card)));
             }
         }
-        if (hoveredIndex >= entries.size()) {
+        if (hoveredIndex >= entries.size()) hoveredIndex = -1;
+        if (hiddenIndex >= entries.size()) hiddenIndex = -1;
+        repaint();
+    }
+
+    public void setHiddenIndex(int index) {
+        this.hiddenIndex = index;
+        repaint();
+    }
+
+    public void setInteractionLocked(boolean locked) {
+        this.interactionLocked = locked;
+        if (locked) {
+            setTrayHovered(false);
             hoveredIndex = -1;
+            pressedIndex = -1;
+            pressPoint = null;
+            dragging = false;
         }
         repaint();
+    }
+
+    public void cancelActiveDrag() {
+        if (!dragging && hiddenIndex < 0) return;
+        dragging = false;
+        pressedIndex = -1;
+        pressPoint = null;
+        hiddenIndex = -1;
+        setCursor(Cursor.getDefaultCursor());
+        repaint();
+        if (dragListener != null) {
+            dragListener.onDragCancel();
+        }
     }
 
     public void stopAnimation() {
@@ -143,6 +281,7 @@ public class HandTrayPanel extends JComponent {
      */
     @Override
     public boolean contains(int x, int y) {
+        if (interactionLocked) return false;
         int h = getHeight();
         if (h <= 0) return false;
         if (y >= h - COLLAPSED_BAR_H) {
@@ -182,7 +321,7 @@ public class HandTrayPanel extends JComponent {
 
         for (int i = 0; i < n; i++) {
             double norm = (n > 1) ? ((i / (double) (n - 1)) * 2.0 - 1.0) : 0.0; // -1 .. +1
-            boolean isHovered = (i == hoveredIndex && trayHovered);
+            boolean isHovered = (i == hoveredIndex && trayHovered && !dragging && i != hiddenIndex);
 
             double scale = isHovered ? 1.0 : baseScale;
             double angleDeg = isHovered ? 0.0 : norm * (4.0 + 4.0 * expandProgress);
@@ -201,11 +340,11 @@ public class HandTrayPanel extends JComponent {
 
         // Paint non-hovered cards left-to-right, then hovered card last on top!
         for (int i = 0; i < n; i++) {
-            if (i != hoveredIndex) {
+            if (i != hoveredIndex && i != hiddenIndex) {
                 drawHandCard(g2, entries.get(i), cardTransforms.get(i), false);
             }
         }
-        if (hoveredIndex >= 0 && hoveredIndex < n) {
+        if (hoveredIndex >= 0 && hoveredIndex < n && hoveredIndex != hiddenIndex) {
             drawHandCard(g2, entries.get(hoveredIndex), cardTransforms.get(hoveredIndex), true);
         }
 
@@ -260,12 +399,13 @@ public class HandTrayPanel extends JComponent {
 
     private int findCardAt(Point p) {
         // Check currently hovered card first (it's drawn on top)
-        if (hoveredIndex >= 0 && hoveredIndex < cardTransforms.size()
+        if (hoveredIndex >= 0 && hoveredIndex < cardTransforms.size() && hoveredIndex != hiddenIndex
                 && cardContains(cardTransforms.get(hoveredIndex), p)) {
             return hoveredIndex;
         }
         // Then right-to-left (topmost overlapping cards first)
         for (int i = cardTransforms.size() - 1; i >= 0; i--) {
+            if (i == hiddenIndex) continue;
             if (cardContains(cardTransforms.get(i), p)) {
                 return i;
             }

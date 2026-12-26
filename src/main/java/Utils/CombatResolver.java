@@ -14,7 +14,7 @@ public final class CombatResolver {
     // Flip these if you want MTG-style untapped-only Guard or capped Lifelink.
     private static final boolean TAPPED_GUARD_BLOCKS = true;
     private static final boolean CAP_LIFELINK_AT_MAX_HP = false;
-    private static final int PLAYER_MAX_HP = 30;
+    private static final int PLAYER_MAX_HP = 40;
 
     public record CombatResult(
             boolean executed,

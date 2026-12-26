@@ -62,11 +62,12 @@ public class PlayerInstance {
     public void useResources(int count) { // only called when we know the count is smaller or equal to current available resources
         for (ResourceInstance resource : resources)
         {
-            if (count == 0) break;
+            if (count <= 0) break;
 
             if (!resource.isTapped) {
                 resource.tap();
                 count--;
+                curResources--;
             }
         }
     }

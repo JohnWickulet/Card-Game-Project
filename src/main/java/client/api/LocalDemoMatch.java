@@ -18,13 +18,16 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
     private final Runnable onLeave;
 
     private final String myUsername;
+    private final String myDeckName;
+    private final String myPortraitImage;
     private final List<CardDefinition> myDeck = new ArrayList<>();
     private final List<CardDefinition> myHand = new ArrayList<>();
     private final List<CardDefinition> myDiscard = new ArrayList<>();
+    private final List<CardDefinition> myExile = new ArrayList<>();
     private final List<BoardCardView> myArtifacts = new ArrayList<>();
     private final List<BoardCardView> myUnits = new ArrayList<>();
 
-    private int myHp = 30;
+    private int myHp = 40;
     private int myTotalRes = 4;
     private int myCurRes = 4;
 
@@ -39,7 +42,9 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
 
     private static final class OpponentState {
         final String name;
-        int hp = 30;
+        final boolean isBot;
+        String portraitImage;
+        int hp = 40;
         int curRes = 3;
         int totalRes = 3;
         int handCount = 5;
@@ -50,6 +55,7 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
 
         OpponentState(String name) {
             this.name = name;
+            this.isBot = name != null && name.toLowerCase().contains("bot");
         }
     }
 
@@ -62,22 +68,44 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             Runnable onLeave
     ) {
         this.myUsername = myUsername;
+        this.myDeckName = (chosenDeck != null && chosenDeck.name() != null && !chosenDeck.name().isBlank())
+                ? chosenDeck.name()
+                : "Starter Deck";
         this.registry = registry;
         this.onUpdate = onUpdate;
         this.onLeave = onLeave;
         this.actingPlayer = myUsername;
         this.initiativeHolder = opponentNames.isEmpty() ? myUsername : opponentNames.getFirst();
 
+        // Pick portrait image from deck's cover card, or first Champion / card with art
+        String coverImg = null;
+        if (chosenDeck != null && chosenDeck.coverCardId() != null) {
+            try {
+                coverImg = registry.get(chosenDeck.coverCardId()).getImage();
+            } catch (NoSuchElementException ignored) {
+            }
+        }
+
         // Expand real deck cards & shuffle
         if (chosenDeck != null) {
             for (Map.Entry<String, Integer> entry : chosenDeck.cards().entrySet()) {
                 try {
                     CardDefinition def = registry.get(entry.getKey());
+                    if (coverImg == null && def instanceof ChampionDefinition && def.getImage() != null) {
+                        coverImg = def.getImage();
+                    }
                     for (int i = 0; i < entry.getValue(); i++) myDeck.add(def);
                 } catch (NoSuchElementException ignored) {
                 }
             }
         }
+        if (coverImg == null) {
+            try {
+                coverImg = registry.get("barad_dur").getImage();
+            } catch (NoSuchElementException ignored) {
+            }
+        }
+        this.myPortraitImage = coverImg;
         Collections.shuffle(myDeck);
 
         // Draw up to 7 starting cards
@@ -91,11 +119,12 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             tryAddSamplePermanent(opp.units, "vanguard_knight");
             tryAddSamplePermanent(opp.units, "orc_raider");
             tryAddSamplePermanent(opp.artifacts, "obsidian_spire");
+            opp.portraitImage = coverImg;
             opponents.add(opp);
         }
 
-        logEntries.add("[MATCH] Started with deck '" + (chosenDeck != null ? chosenDeck.name() : "Demo") + "'.");
-        logEntries.add("[R1] Drew " + myHand.size() + " starting cards. Hover hand to expand; left-click to play; right-click to preview!");
+        logEntries.add("[MATCH] Started with deck '" + myDeckName + "'.");
+        logEntries.add("[R1] Drew " + myHand.size() + " starting cards. Hover hand to expand; drag cards onto the battlefield to play; right-click to preview!");
     }
 
     public void pushState() {
@@ -111,7 +140,7 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
     }
 
     @Override
-    public void onPlayCard(int handIndex, CardDefinition card) {
+    public void onPlayCard(int handIndex, CardDefinition card, TabletopPanel.TargetSelection target) {
         if (handIndex < 0 || handIndex >= myHand.size()) return;
         if (card.getCost() > myCurRes) {
             logEntries.add("[INFO] Not enough resources to play " + card.getName()
@@ -126,14 +155,142 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
         if (card instanceof ArtifactDefinition) {
             myArtifacts.add(BoardCardView.fromDefinition(nextInstanceId.getAndIncrement(), card));
             logEntries.add("[R" + roundNumber + "] " + myUsername + " deployed artifact " + card.getName() + ".");
-        } else if (card instanceof UnitDefinition) {
+        } else if (card instanceof UnitDefinition unit) {
             myUnits.add(BoardCardView.fromDefinition(nextInstanceId.getAndIncrement(), card));
             logEntries.add("[R" + roundNumber + "] " + myUsername + " played " + card.getName() + " onto the board.");
+            // Resolve simple ETB triggers in local demo (e.g. Orc Raider deals 1 damage to each opponent)
+            if (unit.getTriggers() != null) {
+                for (CardSpecs.TriggerSpec tr : unit.getTriggers()) {
+                    if ("CHANGES_ZONE".equals(tr.mode()) && tr.destination() == CardSpecs.Zone.BOARD && tr.execute() != null) {
+                        CardSpecs.EffectSpec eff = tr.execute();
+                        if ("DEAL_DAMAGE".equals(eff.api()) && "ALL_OPPONENTS".equals(eff.defined())) {
+                            for (OpponentState opp : opponents) {
+                                opp.hp = Math.max(0, opp.hp - eff.amount());
+                            }
+                            logEntries.add("[R" + roundNumber + "] " + card.getName()
+                                    + " dealt " + eff.amount() + " damage to each opponent.");
+                        }
+                    }
+                }
+            }
+        } else if (card instanceof UpgradeDefinition upgrade) {
+            applyUpgradeToTarget(upgrade, target);
+            logEntries.add("[R" + roundNumber + "] " + myUsername + " attached " + card.getName()
+                    + (target != null ? " to " + target.displayName() : "") + ".");
+        } else if (card instanceof EventDefinition event) {
+            myDiscard.add(card);
+            applyEventToTarget(event, target);
         } else {
             myDiscard.add(card);
             logEntries.add("[R" + roundNumber + "] " + myUsername + " cast " + card.getName() + ".");
         }
         emitUpdate();
+    }
+
+    private void applyUpgradeToTarget(UpgradeDefinition upgrade, TabletopPanel.TargetSelection target) {
+        if (target == null || target.instanceId() == null) return;
+        int powerDelta = 0;
+        int healthDelta = 0;
+        if (upgrade.getModifiers() != null) {
+            for (CardSpecs.ModifierSpec m : upgrade.getModifiers()) {
+                if ("POWER".equalsIgnoreCase(m.stat())) powerDelta += m.value();
+                if ("HEALTH".equalsIgnoreCase(m.stat())) healthDelta += m.value();
+            }
+        }
+        Set<String> granted = upgrade.getGrantedKeywords() != null ? upgrade.getGrantedKeywords() : Set.of();
+        mutateUnitOnBoard(target.instanceId(), powerDelta, healthDelta, healthDelta, 0, granted);
+    }
+
+    private void applyEventToTarget(EventDefinition event, TabletopPanel.TargetSelection target) {
+        String targetSuffix = target != null ? " targeting " + target.displayName() : "";
+        logEntries.add("[R" + roundNumber + "] " + myUsername + " cast " + event.getName() + targetSuffix + ".");
+
+        if (event.getEffects() == null) return;
+        for (CardSpecs.EffectSpec eff : event.getEffects()) {
+            if (eff == null) continue;
+            if ("DEAL_DAMAGE".equals(eff.api()) && target != null) {
+                if (target.kind() == TabletopPanel.TargetSelection.TargetKind.PLAYER) {
+                    if (myUsername.equals(target.ownerUsername())) {
+                        myHp = Math.max(0, myHp - eff.amount());
+                    } else {
+                        for (OpponentState opp : opponents) {
+                            if (opp.name.equals(target.ownerUsername())) {
+                                opp.hp = Math.max(0, opp.hp - eff.amount());
+                            }
+                        }
+                    }
+                    logEntries.add("[R" + roundNumber + "] " + event.getName()
+                            + " dealt " + eff.amount() + " damage to " + target.displayName() + ".");
+                } else if (target.instanceId() != null) {
+                    boolean died = mutateUnitOnBoard(target.instanceId(), 0, 0, 0, eff.amount(), Set.of());
+                    logEntries.add("[R" + roundNumber + "] " + target.displayName() + " took " + eff.amount()
+                            + " damage" + (died ? " and was destroyed!" : "."));
+                }
+            } else if ("BUFF".equals(eff.api()) && target != null && target.instanceId() != null) {
+                int pDelta = "POWER".equalsIgnoreCase(eff.stat()) ? eff.amount() : 0;
+                int hDelta = "HEALTH".equalsIgnoreCase(eff.stat()) ? eff.amount() : 0;
+                Set<String> kw = (pDelta == 0 && hDelta == 0 && eff.stat() != null) ? Set.of(eff.stat()) : Set.of();
+                mutateUnitOnBoard(target.instanceId(), pDelta, hDelta, hDelta, 0, kw);
+                logEntries.add("[R" + roundNumber + "] " + target.displayName() + " gained +"
+                        + eff.amount() + " " + eff.stat() + ".");
+            }
+        }
+    }
+
+    private boolean mutateUnitOnBoard(
+            int instanceId,
+            int powerDelta,
+            int healthDelta,
+            int maxHpDelta,
+            int damage,
+            Set<String> addKeywords
+    ) {
+        if (mutateUnitInList(myUnits, myDiscard, instanceId, powerDelta, healthDelta, maxHpDelta, damage, addKeywords)) {
+            return true;
+        }
+        for (OpponentState opp : opponents) {
+            if (mutateUnitInList(opp.units, null, instanceId, powerDelta, healthDelta, maxHpDelta, damage, addKeywords)) {
+                opp.discardCount++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean mutateUnitInList(
+            List<BoardCardView> list,
+            List<CardDefinition> discardPile,
+            int instanceId,
+            int powerDelta,
+            int healthDelta,
+            int maxHpDelta,
+            int damage,
+            Set<String> addKeywords
+    ) {
+        for (int i = 0; i < list.size(); i++) {
+            BoardCardView cur = list.get(i);
+            if (cur.instanceId() != instanceId) continue;
+
+            int newPower = (cur.livePower() != null ? cur.livePower() : 0) + powerDelta;
+            int newMaxHp = (cur.maxHealth() != null ? cur.maxHealth() : 0) + maxHpDelta;
+            int newHealth = (cur.liveHealth() != null ? cur.liveHealth() : 0) + healthDelta - damage;
+
+            Set<String> kws = new LinkedHashSet<>(cur.extraKeywords());
+            if (addKeywords != null) kws.addAll(addKeywords);
+
+            if (newHealth <= 0) {
+                list.remove(i);
+                if (discardPile != null) discardPile.add(cur.card());
+                return true; // unit died
+            }
+
+            list.set(i, new BoardCardView(
+                    cur.instanceId(), cur.card(), newPower, newHealth, newMaxHp,
+                    cur.levelProgress(), cur.exhausted(), kws
+            ));
+            return false;
+        }
+        return false;
     }
 
     @Override
@@ -178,17 +335,19 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
 
     private void emitUpdate() {
         PlayerBoardView selfView = new PlayerBoardView(
-                myUsername, myHp, 30, myCurRes, myTotalRes,
+                myUsername, myHp, 40, myCurRes, myTotalRes,
                 myHand.size(), myDeck.size(), myDiscard.size(),
-                myHp <= 0, myArtifacts, myUnits, myDiscard
+                myHp <= 0, myArtifacts, myUnits, myDiscard, myExile,
+                myPortraitImage, myDeckName, false
         );
 
         List<PlayerBoardView> oppViews = new ArrayList<>();
         for (OpponentState opp : opponents) {
             oppViews.add(new PlayerBoardView(
-                    opp.name, opp.hp, 30, opp.curRes, opp.totalRes,
+                    opp.name, opp.hp, 40, opp.curRes, opp.totalRes,
                     opp.handCount, opp.deckCount, opp.discardCount,
-                    opp.hp <= 0, opp.artifacts, opp.units
+                    opp.hp <= 0, opp.artifacts, opp.units, List.of(), List.of(),
+                    opp.portraitImage, null, opp.isBot
             ));
         }
 
