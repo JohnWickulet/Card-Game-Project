@@ -11,10 +11,8 @@ import java.util.List;
 import static Model.CardSpecs.Zone.BOARD;
 
 public final class CombatResolver {
-    // Flip these if you want MTG-style untapped-only Guard or capped Lifelink.
+    // Flip these if you want MTG-style untapped-only Guard
     private static final boolean TAPPED_GUARD_BLOCKS = true;
-    private static final boolean CAP_LIFELINK_AT_MAX_HP = false;
-    private static final int PLAYER_MAX_HP = 40;
 
     public record CombatResult(
             boolean executed,
@@ -170,14 +168,6 @@ public final class CombatResolver {
         if (owner == null) {
             return 0;
         }
-        if (CAP_LIFELINK_AT_MAX_HP) {
-            if (owner.hp >= PLAYER_MAX_HP) {
-                return 0;
-            }
-            int before = owner.hp;
-            owner.hp = Math.min(owner.hp + damageDealt, PLAYER_MAX_HP);
-            return owner.hp - before;
-        }
         owner.hp += damageDealt;
         return damageDealt;
     }
@@ -260,23 +250,24 @@ public final class CombatResolver {
                     trampleDamage = attacker.power - damageToUnit;
                 }
 
+                int dealtToUnit = 0;
                 if (damageToUnit > 0) {
-                    defenderUnit.takeDamage(damageToUnit, hasDeathtouch);
-                    totals.toDefenderUnit += damageToUnit;
+                    dealtToUnit = defenderUnit.takeDamage(damageToUnit, hasDeathtouch);
+                    totals.toDefenderUnit += dealtToUnit;
                 }
                 if (trampleDamage > 0) {
                     defendingPlayer.hp -= trampleDamage;
                     totals.toDefendingPlayer += trampleDamage;
                 }
-                totals.attackerLifelink += applyLifelink(attacker, damageToUnit + trampleDamage);
+                totals.attackerLifelink += applyLifelink(attacker, dealtToUnit + trampleDamage);
             }
         }
 
         if (defenderActs) {
             boolean hasDeathtouch = defenderUnit.hasKeyword(Keywords.DEATHTOUCH);
-            attacker.takeDamage(defenderUnit.power, hasDeathtouch);
-            totals.toAttacker += defenderUnit.power;
-            totals.defenderLifelink += applyLifelink(defenderUnit, defenderUnit.power);
+            int dealtToAttacker = attacker.takeDamage(defenderUnit.power, hasDeathtouch);
+            totals.toAttacker += dealtToAttacker;
+            totals.defenderLifelink += applyLifelink(defenderUnit, dealtToAttacker);
         }
     }
 

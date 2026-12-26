@@ -70,7 +70,86 @@ public class CardRegistry {
                     }
                 }
             }
+            validateCardEffects(def);
         }
+    }
+
+    private void validateCardEffects(CardDefinition def) {
+        if (def instanceof UnitDefinition unit) {
+            if (unit.getTriggers() != null) {
+                for (CardSpecs.TriggerSpec trigger : unit.getTriggers()) {
+                    if (trigger != null) {
+                        validateEffectTree(def.getId(), trigger.execute());
+                    }
+                }
+            }
+            if (unit.getActivatedAbilities() != null) {
+                for (CardSpecs.ActivatedAbilitySpec ability : unit.getActivatedAbilities()) {
+                    if (ability != null) {
+                        validateEffectTree(def.getId(), ability.execute());
+                    }
+                }
+            }
+        } else if (def instanceof ArtifactDefinition artifact) {
+            if (artifact.getTriggers() != null) {
+                for (CardSpecs.TriggerSpec trigger : artifact.getTriggers()) {
+                    if (trigger != null) {
+                        validateEffectTree(def.getId(), trigger.execute());
+                    }
+                }
+            }
+            if (artifact.getActivatedAbility() != null) {
+                for (CardSpecs.ActivatedAbilitySpec ability : artifact.getActivatedAbility()) {
+                    if (ability != null) {
+                        validateEffectTree(def.getId(), ability.execute());
+                    }
+                }
+            }
+        } else if (def instanceof UpgradeDefinition upgrade) {
+            if (upgrade.getGrantedTriggers() != null) {
+                for (CardSpecs.TriggerSpec trigger : upgrade.getGrantedTriggers()) {
+                    if (trigger != null) {
+                        validateEffectTree(def.getId(), trigger.execute());
+                    }
+                }
+            }
+        } else if (def instanceof EventDefinition event) {
+            // EventDefinition.java is not attached; rename getEffects() if needed.
+            if (event.getEffects() != null) {
+                for (CardSpecs.EffectSpec effect : event.getEffects()) {
+                    validateEffectTree(def.getId(), effect);
+                }
+            }
+        }
+    }
+
+    private void validateEffectTree(String cardId, CardSpecs.EffectSpec effect) {
+        if (effect == null) {
+            return;
+        }
+        if ("CREATE".equals(effect.api())) {
+            String tokenId = effect.tokenId();
+            if (tokenId == null || tokenId.isBlank()) {
+                throw new IllegalStateException(
+                        "Card '" + cardId + "' has CREATE effect with missing tokenId");
+            }
+            CardDefinition tokenDef = cards.get(tokenId);
+            if (tokenDef == null) {
+                throw new IllegalStateException(
+                        "Card '" + cardId + "' references missing tokenId: '" + tokenId + "'");
+            }
+            if (!(tokenDef instanceof UnitDefinition || tokenDef instanceof ArtifactDefinition)) {
+                throw new IllegalStateException(
+                        "Card '" + cardId + "' CREATE tokenId '" + tokenId
+                                + "' must be a UNIT, CHAMPION, or ARTIFACT (got " + tokenDef.getCardType() + ")");
+            }
+            if (effect.amount() <= 0) {
+                throw new IllegalStateException(
+                        "Card '" + cardId + "' CREATE effect must have positive amount: " + effect.amount());
+            }
+        }
+        validateEffectTree(cardId, effect.onSuccess());
+        validateEffectTree(cardId, effect.subAbility());
     }
 
     public CardDefinition get(String cardId){

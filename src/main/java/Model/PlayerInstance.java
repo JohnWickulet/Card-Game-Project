@@ -6,8 +6,7 @@ import java.util.List;
 import java.util.ArrayList;
 import Model.CardSpecs.Zone;
 
-import static Model.CardSpecs.Zone.DISCARD;
-import static Model.CardSpecs.Zone.EXILE;
+import static Model.CardSpecs.Zone.*;
 
 public class PlayerInstance {
     public DeckInstance deck;
@@ -59,29 +58,69 @@ public class PlayerInstance {
         curResources++;
     }
 
-    public void useResources(int count) { // only called when we know the count is smaller or equal to current available resources
-        for (ResourceInstance resource : resources)
-        {
-            if (count <= 0) break;
-
+    public void useResources(int count) {
+        if (count < 0) {
+            throw new IllegalArgumentException("Resource cost cannot be negative: " + count);
+        }
+        int remaining = count;
+        for (ResourceInstance resource : resources) {
+            if (remaining == 0) {
+                break;
+            }
             if (!resource.isTapped) {
                 resource.tap();
-                count--;
-                curResources--;
+                remaining--;
             }
+        }
+        if (remaining > 0) {
+            throw new IllegalStateException(
+                    "Not enough untapped resources to pay " + count + " (short by " + remaining + ")");
         }
     }
 
-    public void playCard(CardDefinition card) throws InsufficientManaException {
-        // First, check for cost constraints
+    public CardInstance playCard(CardDefinition card) throws InsufficientManaException {
+        return playCard(card, null);
+    }
+
+    public CardInstance playCard(CardDefinition card, UnitInstance upgradeTarget) throws InsufficientManaException {
+        if (card == null) {
+            throw new IllegalArgumentException("Cannot play a null card");
+        }
+        if (!hand.contains(card)) {
+            throw new IllegalStateException("Card is not in hand: " + card.getId());
+        }
+        if (card instanceof UpgradeDefinition
+                && (upgradeTarget == null || upgradeTarget.isDead() || upgradeTarget.getZone() != BOARD)) {
+            throw new IllegalArgumentException("Playing an upgrade requires a living unit on BOARD");
+        }
+
         int neededCost = card.getCost();
-        if (neededCost > curResources)
+        if (neededCost < 0) {
+            throw new IllegalArgumentException("Card cost cannot be negative: " + neededCost);
+        }
+        if (neededCost > curResources) {
             throw new InsufficientManaException(card.getId());
+        }
+
+        // Instantiate before mutating hand/resources (ChampionDefinition extends UnitDefinition).
+        CardInstance instance = switch (card) {
+            case ChampionDefinition champDef -> new ChampionInstance(champDef, this);
+            case UnitDefinition unitDef -> new UnitInstance(unitDef, this);
+            case ArtifactDefinition artifactDef -> new ArtifactInstance(artifactDef, this);
+            case UpgradeDefinition upgradeDef -> new UpgradeInstance(upgradeDef, BOARD, this, upgradeTarget);
+            case EventDefinition eventDef -> new EventInstance(eventDef, HAND, this);
+            default -> throw new UnsupportedOperationException("Unsupported card type: " + card.getCardType());
+        };
 
         hand.remove(card);
         useResources(neededCost);
 
-        // After paying, instantiate the card
+        // Events resolve off-board and move straight to discard in MatchManager.
+        if (instance instanceof PermanentInstance) {
+            board.add(instance);
+        }
+
+        return instance;
     }
 
     public void millCards(int count) {
@@ -191,5 +230,15 @@ public class PlayerInstance {
         }
 
         return false;
+    }
+
+    public CardDefinition drawCard() {
+        if (deck.isEmpty()) {
+            hp = 0;
+            return null;
+        }
+        CardDefinition card = deck.removeTop();
+        hand.add(card);
+        return card;
     }
 }

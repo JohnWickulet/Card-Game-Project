@@ -4,6 +4,7 @@ import MatchManagement.MatchManager;
 import Model.*;
 import Model.CardSpecs.*;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static Model.CardSpecs.Zone.DISCARD;
@@ -24,6 +25,7 @@ public class AbilityUtils {
         List<Object> nextPrevious = (targets == null || targets.isEmpty())
                 ? List.of()
                 : List.copyOf(targets);
+        List<PermanentInstance> toDiscard = new ArrayList<>();
 
         if (targets != null && !targets.isEmpty()) {
             isSuccessful = true;
@@ -31,6 +33,7 @@ public class AbilityUtils {
                 case "DEAL_DAMAGE":
                     UnitInstance sourceUnit = origin instanceof UnitInstance u ? u : null;
                     boolean isDeathtouch = sourceUnit != null && sourceUnit.hasKeyword(Keywords.DEATHTOUCH);
+                    List<UnitInstance> lethalUnits = new ArrayList<>();
                     for (Object target : targets) {
                         if (target instanceof PlayerInstance player) {
                             if (effect.amount() > 0) {
@@ -41,28 +44,73 @@ public class AbilityUtils {
                             int dealt = unit.takeDamage(effect.amount(), isDeathtouch);
                             CombatResolver.applyLifelink(sourceUnit, dealt);
                             if (unit.isDead()) {
-                                unit.discardCard();
+                                lethalUnits.add(unit);
                             }
                         }
+                    }
+                    if (!lethalUnits.isEmpty()) {
+                        match.movePermanentsToDiscard(lethalUnits);
                     }
                     break;
 
                 case "HEAL":
-                    for (Object target : targets)
-                        if (target instanceof PlayerInstance)
-                            ((PlayerInstance) target).hp = Math.min(effect.amount() + ((PlayerInstance) target).hp, 40);
-                        else if (target instanceof UnitInstance)
-                            ((UnitInstance) target).health = Math.min(effect.amount() + ((UnitInstance) target).health, ((UnitInstance) target).getMaxHp());
+                    for (Object target : targets) {
+                        if (target instanceof PlayerInstance player) {
+                            if (effect.amount() > 0) {
+                                player.hp += effect.amount();
+                            }
+                        } else if (target instanceof UnitInstance unit
+                                && unit.getZone() == Zone.BOARD
+                                && !unit.isDead()) {
+                            unit.heal(effect.amount());
+                        }
+                    }
                     break;
 
                 case "SACRIFICE": // can only be done on other cards; since list is not empty the player chose to discard
-                    for (Object target : targets)
-                        ((PermanentInstance) target).discardCard();
+                    for (Object target : targets) {
+                        if (target instanceof PermanentInstance perm) {
+                            toDiscard.add(perm);
+                        }
+                    }
+                    if (!toDiscard.isEmpty()) {
+                        match.movePermanentsToDiscard(toDiscard);
+                    }
+                    break;
+
+                case "CREATE":
+                    isSuccessful = false;
+                    int count = effect.amount();
+                    if (count < 0) {
+                        throw new IllegalArgumentException("CREATE amount cannot be negative: " + count);
+                    }
+                    if (effect.tokenId() == null || effect.tokenId().isBlank()) {
+                        throw new IllegalArgumentException("CREATE effect requires a non-blank tokenId");
+                    }
+                    if (count == 0) {
+                        break;
+                    }
+                    List<CardInstance> created = new ArrayList<>();
+                    for (Object target : targets) {
+                        if (target instanceof PlayerInstance player) {
+                            for (int i = 0; i < count; i++) {
+                                created.add(match.spawnToken(effect.tokenId(), player));
+                            }
+                        } else {
+                            throw new IllegalArgumentException(
+                                    "CREATE target must be a PlayerInstance, got: "
+                                            + target.getClass().getSimpleName());
+                        }
+                    }
+                    if (!created.isEmpty()) {
+                        isSuccessful = true;
+                        nextPrevious = List.copyOf(created);
+                    }
                     break;
 
                 case "MILL": // can only be done on other players
                     for (Object target : targets)
-                        ((PlayerInstance) target).millCards(effect.amount());
+                        match.millCards((PlayerInstance) target, effect.amount());
                     break;
 
                 case "BUFF":
@@ -97,7 +145,12 @@ public class AbilityUtils {
 
                 case "DESTROY": // can only be applied to permanents
                     for (Object target : targets) {
-                        ((PermanentInstance) target).discardCard();
+                        if (target instanceof PermanentInstance perm) {
+                            toDiscard.add(perm);
+                        }
+                    }
+                    if (!toDiscard.isEmpty()) {
+                        match.movePermanentsToDiscard(toDiscard);
                     }
                     break;
 
@@ -108,7 +161,7 @@ public class AbilityUtils {
                             List<CardDefinition> chosen = match.chooseCardsFromHand(player, effect, origin);
                             if (chosen != null)
                                 for (CardDefinition card : chosen)
-                                    if (player.discardCard(card))
+                                    if (match.discardFromHand(player, card))
                                         isSuccessful = true;
                         }
                     }
@@ -117,9 +170,13 @@ public class AbilityUtils {
                 case "EXILE":
                     Object first = targets.getFirst();
                     if (first instanceof PermanentInstance) {
+                        List<PermanentInstance> toExile = new ArrayList<>();
                         for (Object target : targets) {
-                            ((PermanentInstance) target).exileCard();
+                            if (target instanceof PermanentInstance perm) {
+                                toExile.add(perm);
+                            }
                         }
+                        isSuccessful = !toExile.isEmpty() && match.movePermanentsToExile(toExile);
                     } else if (first instanceof PlayerInstance) {
                         isSuccessful = false;
                         String filter = effect.validTarget();
@@ -132,7 +189,7 @@ public class AbilityUtils {
                                 List<CardDefinition> chosen = match.chooseCardsFromHand(player, effect, origin);
                                 if (chosen != null) {
                                     for (CardDefinition card : chosen) {
-                                        if (player.exileCard(card, HAND)) {
+                                        if (match.exileFromZone(player, card, HAND)) {
                                             isSuccessful = true;
                                         }
                                     }
@@ -144,7 +201,7 @@ public class AbilityUtils {
                                 List<CardDefinition> chosen = match.chooseCardsFromDiscard(player, effect, origin);
                                 if (chosen != null) {
                                     for (CardDefinition card : chosen) {
-                                        if (player.exileCard(card, DISCARD)) {
+                                        if (match.exileFromZone(player, card, DISCARD)) {
                                             isSuccessful = true;
                                         }
                                     }

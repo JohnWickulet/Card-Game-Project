@@ -1,0 +1,15 @@
+{
+  "id": "goblin_token",
+  "name": "Goblin",
+  "cardType": "UNIT",
+  "cost": 0,
+  "aspects": ["RED"],
+  "collectible": false,
+  "image": "images/goblin_token.png",
+  "text": "",
+  "power": 1,
+  "health": 1,
+  "keywords": [],
+  "triggers": [],
+  "activatedAbilities": []
+}

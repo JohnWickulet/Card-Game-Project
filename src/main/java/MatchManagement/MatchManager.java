@@ -5,14 +5,15 @@ import Model.*;
 import Model.CardSpecs.*;
 import common.DeckValidator;
 import common.ValidationResult;
-
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
-
+import CustomExceptions.InsufficientManaException;
+import Utils.AbilityUtils;
+import Utils.CombatResolver;
 import static MatchManagement.MatchManager.MatchPhase.*;
 import static Model.CardSpecs.Duration.*;
 
@@ -68,9 +69,18 @@ public class MatchManager implements Runnable {
 
     private final Set<String> abortedPlayers = ConcurrentHashMap.newKeySet();
 
+    private static String normalizeUsername(String username) {
+        return username == null ? null : username.trim().toLowerCase(Locale.ROOT);
+    }
+
     private static final class LobbySlot {
+        final String username;
         Integer deckId;
         boolean ready;
+
+        LobbySlot(String username) {
+            this.username = username;
+        }
     }
 
     private record PendingTargetChoice(
@@ -89,6 +99,24 @@ public class MatchManager implements Runnable {
 
     // Global (non-boardOnly) champion progress: player -> base champion id -> count
     private final Map<PlayerInstance, Map<String, Integer>> globalChampionProgress = new IdentityHashMap<>();
+
+    private static final int MAX_TRIGGER_RESOLUTIONS = 200;
+    private static final boolean TURN_TRIGGERS_WATCH_ALL_BOARDS = false;
+
+    private record QueuedTrigger(TriggerSpec spec, CardInstance origin, PlayerInstance owner) {}
+
+    private record PendingZoneTransition(
+            CardInstance instance,
+            CardDefinition definition,
+            PlayerInstance owner,
+            Zone origin,
+            Zone destination,
+            List<TriggerSpec> preRemovalTriggers
+    ) {}
+
+    private final Deque<QueuedTrigger> triggerQueue = new ArrayDeque<>();
+    private int triggerBatchDepth = 0;
+    private boolean drainingTriggers = false;
 
     private final Object modifiersLock = new Object();
     private final Object targetLock = new Object();
@@ -166,25 +194,27 @@ public class MatchManager implements Runnable {
             transport.sendToPlayer(username, "MATCH: No target selection is pending.");
             return;
         }
-        if (!pending.playerName().equalsIgnoreCase(username)) {
+
+        String userKey = normalizeUsername(username);
+        if (userKey == null || !Objects.equals(normalizeUsername(pending.playerName()), userKey)) {
             transport.sendToPlayer(username, "MATCH: Waiting for " + pending.playerName() + " to pick.");
             return;
         }
 
         String arg = rawArg == null ? "" : rawArg.trim();
         if (arg.isEmpty()) {
-            transport.sendToPlayer(username, formatUsageHint(pending));
+            transport.sendToPlayer(pending.playerName(), formatUsageHint(pending));
             return;
         }
 
         if ("skip".equalsIgnoreCase(arg)) {
             if (!pending.optional()) {
-                transport.sendToPlayer(username,
+                transport.sendToPlayer(pending.playerName(),
                         "MATCH: Selection is required. " + formatUsageHint(pending));
                 return;
             }
             if (!pending.future().complete(List.of())) {
-                transport.sendToPlayer(username, "MATCH: Selection already submitted.");
+                transport.sendToPlayer(pending.playerName(), "MATCH: Selection already submitted.");
             }
             return;
         }
@@ -192,13 +222,13 @@ public class MatchManager implements Runnable {
         ParsedIndices parsed = parseDistinctIndices(
                 arg, pending.candidateCount(), pending.minChoices(), pending.maxChoices());
         if (parsed.error() != null) {
-            transport.sendToPlayer(username,
+            transport.sendToPlayer(pending.playerName(),
                     "MATCH: " + parsed.error() + " " + formatUsageHint(pending));
             return;
         }
 
         if (!pending.future().complete(parsed.indices())) {
-            transport.sendToPlayer(username, "MATCH: Selection already submitted.");
+            transport.sendToPlayer(pending.playerName(), "MATCH: Selection already submitted.");
         }
     }
 
@@ -257,30 +287,41 @@ public class MatchManager implements Runnable {
 
     public void cancelPendingTarget(String username) {
         synchronized (targetLock) {
-            boolean active = username != null && isActivePlayer(username);
+            String key = normalizeUsername(username);
+            boolean active = key != null && isActivePlayer(key);
             if (active) {
-                abortedPlayers.add(username.toLowerCase());
+                abortedPlayers.add(key);
             }
             PendingTargetChoice pending = this.pendingTargetChoice;
-            if (pending != null && (username == null
+            if (pending != null && (key == null
                     || active
-                    || pending.playerName().equalsIgnoreCase(username))) {
+                    || Objects.equals(normalizeUsername(pending.playerName()), key))) {
                 pending.future().cancel(true);
+                if (key == null) {
+                    this.pendingTargetChoice = null;
+                }
             }
         }
     }
 
     private boolean isActivePlayer(String username) {
-        return players.stream().anyMatch(p -> p.username.equalsIgnoreCase(username));
+        String key = normalizeUsername(username);
+        return key != null && players.stream().anyMatch(p -> key.equals(normalizeUsername(p.username)));
     }
 
     @Override
     public void run() {
         Thread self = Thread.currentThread();
         try {
-            while (isRunning) {
+            while (isRunning && !self.isInterrupted()) {
                 MatchEvent event = inbox.take();
-                handleEvent(event);
+                try {
+                    handleEvent(event);
+                } catch (RuntimeException e) {
+                    System.err.println("[MatchManager] Uncaught error handling " + event + ": " + e.getMessage());
+                    e.printStackTrace(System.err);
+                    recoverFromError(e);
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -291,6 +332,30 @@ public class MatchManager implements Runnable {
                     managerThread = null;
                     resetState();
                 }
+            }
+        }
+    }
+
+    private void recoverFromError(RuntimeException error) {
+        if (!isRunning || Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        String detail = error.getMessage() == null || error.getMessage().isBlank()
+                ? error.getClass().getSimpleName()
+                : error.getMessage();
+        try {
+            transport.sendToAll(state != LOBBY
+                    ? "MATCH ERROR: Unexpected error (" + detail + "). Returning to lobby."
+                    : "LOBBY ERROR: Unexpected error (" + detail + ").");
+        } catch (RuntimeException transportError) {
+            System.err.println("[MatchManager] Error while notifying players: " + transportError.getMessage());
+        }
+        if (state != LOBBY) {
+            try {
+                resetToLobby(null);
+            } catch (RuntimeException resetError) {
+                System.err.println("[MatchManager] Error while resetting to lobby: " + resetError.getMessage());
+                resetState();
             }
         }
     }
@@ -318,6 +383,9 @@ public class MatchManager implements Runnable {
         state = LOBBY;
         resetTurnState();
         globalChampionProgress.clear();
+        triggerQueue.clear();
+        triggerBatchDepth = 0;
+        drainingTriggers = false;
     }
 
     private void handleEvent(MatchEvent event) {
@@ -326,10 +394,13 @@ public class MatchManager implements Runnable {
         }
 
         if (state != LOBBY) {
-            if (event instanceof MatchEvent.PlayerLeft left && lobbySlots.containsKey(left.username())) {
-                transport.sendToAll("MATCH: " + left.username() + " disconnected. Returning to lobby.");
-                resetToLobby(left.username());
-                return;
+            if (event instanceof MatchEvent.PlayerLeft left) {
+                LobbySlot removed = lobbySlots.get(normalizeUsername(left.username()));
+                if (removed != null) {
+                    transport.sendToAll("MATCH: " + removed.username + " disconnected. Returning to lobby.");
+                    resetToLobby(removed.username);
+                    return;
+                }
             }
             if (event instanceof MatchEvent.PlayerJoined joined) {
                 transport.sendToPlayer(joined.username(), "MATCH: A match is already in progress.");
@@ -353,49 +424,51 @@ public class MatchManager implements Runnable {
         switch (event) {
             case MatchEvent.PlayerJoined joined -> {
                 String user = joined.username();
-                if (user == null || user.isBlank() || lobbySlots.containsKey(user)) {
+                String key = normalizeUsername(user);
+                if (key == null || key.isEmpty() || lobbySlots.containsKey(key)) {
                     return;
                 }
                 if (lobbySlots.size() >= REQUIRED_PLAYERS) {
                     transport.sendToPlayer(user, "LOBBY: Lobby is full (" + REQUIRED_PLAYERS + "/" + REQUIRED_PLAYERS + ").");
                     return;
                 }
-                lobbySlots.put(user, new LobbySlot());
+                lobbySlots.put(key, new LobbySlot(user));
                 transport.sendToPlayer(user, "LOBBY: Choose a deck with '#deck <deckId>', then type '#ready'.");
                 broadcastLobbyStatus();
             }
 
             case MatchEvent.PlayerLeft left -> {
-                if (lobbySlots.remove(left.username()) != null) {
-                    transport.sendToAll("LOBBY: " + left.username() + " left the lobby.");
+                LobbySlot removed = lobbySlots.remove(normalizeUsername(left.username()));
+                if (removed != null) {
+                    transport.sendToAll("LOBBY: " + removed.username + " left the lobby.");
                     broadcastLobbyStatus();
                 }
             }
 
             case MatchEvent.SelectDeck select -> {
-                LobbySlot slot = lobbySlots.get(select.username());
+                LobbySlot slot = lobbySlots.get(normalizeUsername(select.username()));
                 if (slot == null) {
                     return;
                 }
                 if (select.deckId() <= 0) {
-                    transport.sendToPlayer(select.username(), "LOBBY: Deck ID must be a positive integer.");
+                    transport.sendToPlayer(slot.username, "LOBBY: Deck ID must be a positive integer.");
                     return;
                 }
                 // TODO: Verify deck ownership once EchoServer passes authenticated player IDs / deck lookup.
                 slot.deckId = select.deckId();
                 slot.ready = false; // changing deck cancels ready state
-                transport.sendToPlayer(select.username(),
+                transport.sendToPlayer(slot.username,
                         "LOBBY: Selected deck " + select.deckId() + ". Type '#ready' when you are set.");
                 broadcastLobbyStatus();
             }
 
             case MatchEvent.SetReady setReady -> {
-                LobbySlot slot = lobbySlots.get(setReady.username());
+                LobbySlot slot = lobbySlots.get(normalizeUsername(setReady.username()));
                 if (slot == null) {
                     return;
                 }
                 if (setReady.ready() && slot.deckId == null) {
-                    transport.sendToPlayer(setReady.username(), "LOBBY: Choose a deck first with '#deck <deckId>'.");
+                    transport.sendToPlayer(slot.username, "LOBBY: Choose a deck first with '#deck <deckId>'.");
                     return;
                 }
                 slot.ready = setReady.ready();
@@ -433,9 +506,8 @@ public class MatchManager implements Runnable {
     private void broadcastLobbyStatus() {
         StringBuilder sb = new StringBuilder("LOBBY (")
                 .append(lobbySlots.size()).append("/").append(REQUIRED_PLAYERS).append("):");
-        for (Map.Entry<String, LobbySlot> entry : lobbySlots.entrySet()) {
-            LobbySlot slot = entry.getValue();
-            sb.append(" [").append(entry.getKey())
+        for (LobbySlot slot : lobbySlots.values()) {
+            sb.append(" [").append(slot.username)
                     .append(" | deck=").append(slot.deckId == null ? "none" : slot.deckId)
                     .append(" | ").append(slot.ready ? "READY" : "NOT READY")
                     .append("]");
@@ -450,12 +522,11 @@ public class MatchManager implements Runnable {
         List<PlayerInstance> builtPlayers = new ArrayList<>(REQUIRED_PLAYERS);
         List<String> failedUsers = new ArrayList<>();
 
-        for (Map.Entry<String, LobbySlot> entry : lobbySlots.entrySet()) {
+        for (LobbySlot slot : lobbySlots.values()) {
             if (!isRunning || Thread.currentThread().isInterrupted()) {
                 return;
             }
-            String username = entry.getKey();
-            LobbySlot slot = entry.getValue();
+            String username = slot.username;
             int deckId = slot.deckId;
 
             try {
@@ -559,7 +630,10 @@ public class MatchManager implements Runnable {
 
     private void resetToLobby(String disconnectedUser) {
         cancelPendingTarget(disconnectedUser);
-        lobbySlots.remove(disconnectedUser);
+        if (disconnectedUser != null) {
+            lobbySlots.remove(normalizeUsername(disconnectedUser));
+        }
+        dropStaleGameplayEvents();
         startProgress.clear();
         for (LobbySlot slot : lobbySlots.values()) {
             slot.ready = false;
@@ -573,6 +647,14 @@ public class MatchManager implements Runnable {
         broadcastLobbyStatus();
         resetTurnState();
         globalChampionProgress.clear();
+        triggerQueue.clear();
+        triggerBatchDepth = 0;
+        drainingTriggers = false;
+    }
+
+    private void dropStaleGameplayEvents() {
+        inbox.removeIf(event -> !(event instanceof MatchEvent.PlayerJoined)
+                && !(event instanceof MatchEvent.PlayerLeft));
     }
 
     // --- State 3+: START / gameplay hooks ------------------------------------
@@ -583,7 +665,7 @@ public class MatchManager implements Runnable {
         }
         startProgress.clear();
         for (PlayerInstance player : players) {
-            startProgress.put(player.username, new StartProgress());
+            startProgress.put(normalizeUsername(player.username), new StartProgress());
             promptMulligan(player);
         }
     }
@@ -599,7 +681,7 @@ public class MatchManager implements Runnable {
     }
 
     private void handleMulligan(String username, boolean wantsMulligan) {
-        StartProgress progress = startProgress.get(username);
+        StartProgress progress = startProgress.get(normalizeUsername(username));
         PlayerInstance player = findPlayer(username);
         if (progress == null || player == null) {
             return;
@@ -607,13 +689,13 @@ public class MatchManager implements Runnable {
 
         if (progress.step != OpeningStep.MULLIGAN) {
             if (wantsMulligan && progress.mulliganUsed) {
-                transport.sendToPlayer(username, "START: You can only mulligan once.");
+                transport.sendToPlayer(player.username, "START: You can only mulligan once.");
             } else if (progress.step == OpeningStep.RESOURCE) {
-                transport.sendToPlayer(username,
+                transport.sendToPlayer(player.username,
                         "START: Mulligan choice already made. Choose " + INITIAL_RESOURCE_COUNT
                                 + " cards to resource (e.g. '#resource 1,2').");
             } else {
-                transport.sendToPlayer(username,
+                transport.sendToPlayer(player.username,
                         "START: Opening setup already complete. Waiting for opponent.");
             }
             return;
@@ -623,29 +705,29 @@ public class MatchManager implements Runnable {
             progress.mulliganUsed = true;
             player.mulligan(); // returns hand to deck, shuffles, draws 7
             progress.step = OpeningStep.RESOURCE;
-            transport.sendToAll("START: " + username + " took a mulligan.");
+            transport.sendToAll("START: " + player.username + " took a mulligan.");
         } else {
             progress.step = OpeningStep.RESOURCE;
-            transport.sendToAll("START: " + username + " kept their opening hand.");
+            transport.sendToAll("START: " + player.username + " kept their opening hand.");
         }
 
         promptOpeningResources(player);
     }
 
     private void handleOpeningResource(String username, String rawIndices) {
-        StartProgress progress = startProgress.get(username);
+        StartProgress progress = startProgress.get(normalizeUsername(username));
         PlayerInstance player = findPlayer(username);
         if (progress == null || player == null) {
             return;
         }
 
         if (progress.step == OpeningStep.MULLIGAN) {
-            transport.sendToPlayer(username,
+            transport.sendToPlayer(player.username,
                     "START: Decide your mulligan first with '#mulligan' or '#keep'.");
             return;
         }
         if (progress.step == OpeningStep.DONE) {
-            transport.sendToPlayer(username,
+            transport.sendToPlayer(player.username,
                     "START: Opening setup already complete. Waiting for opponent.");
             return;
         }
@@ -654,7 +736,7 @@ public class MatchManager implements Runnable {
         if (required > 0) {
             ParsedIndices parsed = parseDistinctIndices(rawIndices, player.hand.size(), required, required);
             if (parsed.error() != null) {
-                transport.sendToPlayer(username,
+                transport.sendToPlayer(player.username,
                         "START: " + parsed.error()
                                 + " Usage: '#resource 1,2' (pick " + required
                                 + " distinct numbers from 1-" + player.hand.size() + ").");
@@ -669,6 +751,7 @@ public class MatchManager implements Runnable {
             }
             for (CardDefinition card : toResource) {
                 player.resourceCard(card);
+                notifyZoneChange(card, player, Zone.HAND, Zone.RESOURCE);
             }
 
             String resourcedNames = toResource.stream()
@@ -676,7 +759,7 @@ public class MatchManager implements Runnable {
                             ? def.getName()
                             : (def != null ? def.getId() : "Unknown card"))
                     .collect(Collectors.joining(", "));
-            transport.sendToPlayer(username,
+            transport.sendToPlayer(player.username,
                     "START: Resourced [" + resourcedNames + "] (Resources: "
                             + player.curResources + "/" + player.totalResources + ")."
                             + "\nRemaining hand (" + player.hand.size() + " cards):\n"
@@ -689,7 +772,7 @@ public class MatchManager implements Runnable {
             state = ACTION;
             enterAction();
         } else {
-            transport.sendToAll("START: " + username + " finished resourcing. Waiting for opponent.");
+            transport.sendToAll("START: " + player.username + " finished resourcing. Waiting for opponent.");
         }
     }
 
@@ -714,7 +797,7 @@ public class MatchManager implements Runnable {
             return false;
         }
         for (PlayerInstance player : players) {
-            StartProgress progress = startProgress.get(player.username);
+            StartProgress progress = startProgress.get(normalizeUsername(player.username));
             if (progress == null || progress.step != OpeningStep.DONE) {
                 return false;
             }
@@ -723,11 +806,12 @@ public class MatchManager implements Runnable {
     }
 
     private PlayerInstance findPlayer(String username) {
-        if (username == null) {
+        String target = normalizeUsername(username);
+        if (target == null) {
             return null;
         }
         for (PlayerInstance player : players) {
-            if (player.username.equals(username)) {
+            if (target.equals(normalizeUsername(player.username))) {
                 return player;
             }
         }
@@ -794,41 +878,58 @@ public class MatchManager implements Runnable {
 
         switch (action) {
             case PLAY_CARD -> {
-                // TODO: Validate playable cards in hand and resolve playing a card.
+                if (!handlePlayCard(active)) {
+                    if (!isMatchAborted()) {
+                        enterTurnPlay();
+                    }
+                    return;
+                }
                 passedSinceLastAction.clear();
-                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
-                        + active.username + " chose to PLAY A CARD (resolution not implemented yet).");
             }
+
             case ATTACK -> {
-                // TODO: Validate legal attackers and resolve combat.
+                if (!handleAttack(active)) {
+                    if (!isMatchAborted()) {
+                        enterTurnPlay();
+                    }
+                    return;
+                }
                 passedSinceLastAction.clear();
-                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
-                        + active.username + " chose to ATTACK (resolution not implemented yet).");
             }
+
             case USE_ABILITY -> {
-                // TODO: Validate a permanent on board has a usable activated ability and resolve it.
+                if (!handleUseAbility(active)) {
+                    if (!isMatchAborted()) {
+                        enterTurnPlay();
+                    }
+                    return;
+                }
                 passedSinceLastAction.clear();
-                transport.sendToAll("ACTION [Round " + roundNumber + "]: "
-                        + active.username + " chose to USE A CARD ABILITY (resolution not implemented yet).");
             }
+
             case PASS -> {
-                passedSinceLastAction.add(active.username);
+                passedSinceLastAction.add(normalizeUsername(active.username));
                 transport.sendToAll("ACTION [Round " + roundNumber + "]: "
                         + active.username + " passed the turn.");
             }
+
             case TAKE_INITIATIVE -> {
                 if (initiativePlayerIndex != null) {
-                    transport.sendToPlayer(username,
+                    transport.sendToPlayer(active.username,
                             "ACTION: Initiative was already taken this round by "
                                     + players.get(initiativePlayerIndex).username
                                     + ". Choose another action or pass.");
                     return;
                 }
                 initiativePlayerIndex = activePlayerIndex;
-                passedSinceLastAction.add(active.username);
+                passedSinceLastAction.add(normalizeUsername(active.username));
                 transport.sendToAll("ACTION [Round " + roundNumber + "]: "
                         + active.username + " took INITIATIVE (auto-passes for the rest of this round and goes first next round).");
             }
+        }
+
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
+            return;
         }
 
         enterTurnEnd();
@@ -844,15 +945,17 @@ public class MatchManager implements Runnable {
         if (roundStartPending) {
             roundStartPending = false;
             transport.sendToAll("ACTION [Round " + roundNumber + "]: Round Start.");
-            // TODO: Fire ROUND_START triggers across players.
-            if (isMatchAborted()) {
+            firePhaseTriggers("ROUND_START", null);
+            flushTriggersIfReady();
+            if (isMatchAborted() || checkAndHandleMatchEnd()) {
                 return;
             }
         }
 
         transport.sendToAll("ACTION [Round " + roundNumber + "]: " + active.username + "'s turn — START.");
-        // TODO: Fire TURN_START triggers for active player / permanents.
-        if (isMatchAborted()) {
+        firePhaseTriggers("TURN_START", active);
+        flushTriggersIfReady();
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
 
@@ -897,19 +1000,21 @@ public class MatchManager implements Runnable {
         transport.sendToAll("ACTION [Round " + roundNumber + "]: " + active.username + "'s turn — END.");
 
         // 1. Check deaths before remaining triggers fire.
-        // TODO: Resolve dead cards (board -> discard) and player deaths.
+        flushTriggersIfReady();
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
 
         // 2. Fire end-of-turn triggers.
-        // TODO: Fire TURN_END triggers for active player / permanents.
-        if (isMatchAborted()) {
+        firePhaseTriggers("TURN_END", active);
+        flushTriggersIfReady();
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
 
         // 3. Expire END_OF_TURN modifiers and re-check deaths.
-        // TODO: Resolve dead cards, remove END_OF_TURN modifiers, re-check deaths.
+        removeModifiers(END_OF_TURN);
+        flushTriggersIfReady();
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
@@ -935,7 +1040,7 @@ public class MatchManager implements Runnable {
 
             if (hasTakenInitiative(activePlayerIndex)) {
                 PlayerInstance autoPasser = getCurrentPlayer();
-                passedSinceLastAction.add(autoPasser.username);
+                passedSinceLastAction.add(normalizeUsername(autoPasser.username));
                 transport.sendToAll("ACTION [Round " + roundNumber + "]: "
                         + autoPasser.username + " automatically passes (took initiative).");
                 if (allAlivePlayersPassed()) {
@@ -956,12 +1061,14 @@ public class MatchManager implements Runnable {
         }
         turnStep = TurnStep.END;
 
-        // TODO: Fire ROUND_END triggers across players.
-        if (isMatchAborted()) {
+        firePhaseTriggers("ROUND_END", null);
+        flushTriggersIfReady();
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
 
-        // TODO: Resolve dead cards, remove END_OF_ROUND modifiers, re-check deaths.
+        removeModifiers(END_OF_ROUND);
+        flushTriggersIfReady();
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
@@ -979,7 +1086,72 @@ public class MatchManager implements Runnable {
         turnStep = null;
 
         transport.sendToAll("REGROUP [Round " + roundNumber + "]: All players passed — entering regroup phase.");
-        // TODO: Regroup steps (untap permanents, draw, refresh/gain resources, etc.).
+
+        // 1. Untap permanents/resources, clear summoning sickness, and refresh resources.
+        for (PlayerInstance player : players) {
+            for (CardInstance card : player.board) {
+                if (card instanceof PermanentInstance perm) {
+                    perm.untap();
+                }
+                if (card instanceof UnitInstance unit) {
+                    unit.clearEnteredThisTurn();
+                }
+            }
+            for (ResourceInstance resource : player.resources) {
+                resource.untap();
+            }
+            player.curResources = player.totalResources;
+        }
+
+        int regroupStart = resolveNextRoundStartIndex();
+        if (regroupStart < 0) {
+            enterEnd(null);
+            return;
+        }
+
+        // 2. Each alive player draws 1 card (batched so simultaneous deck-outs resolve as a draw).
+        boolean batchCompleted = false;
+        beginTriggerBatch();
+        try {
+            for (PlayerInstance player : getAlivePlayersFrom(regroupStart)) {
+                CardDefinition drawn = player.drawCard();
+                if (drawn == null) {
+                    transport.sendToAll("REGROUP: " + player.username
+                            + " tried to draw from an empty deck!");
+                } else {
+                    transport.sendToPlayer(player.username,
+                            "REGROUP: You drew " + formatCardDefinition(drawn) + ".");
+                    transport.sendToAll("REGROUP: " + player.username + " drew a card.");
+                    recordZoneChange(drawn, player, Zone.DECK, Zone.HAND, null, List.of());
+                }
+            }
+            batchCompleted = true;
+        } finally {
+            endTriggerBatch(batchCompleted);
+        }
+
+        if (isMatchAborted() || checkAndHandleMatchEnd()) {
+            return;
+        }
+
+        // 3. Each alive player may optionally resource 1 card from their hand.
+        regroupStart = resolveNextRoundStartIndex();
+        if (regroupStart < 0) {
+            enterEnd(null);
+            return;
+        }
+        for (PlayerInstance player : getAlivePlayersFrom(regroupStart)) {
+            if (isMatchAborted() || checkAndHandleMatchEnd()) {
+                return;
+            }
+            if (!isPlayerAlive(player)) {
+                continue;
+            }
+            promptRegroupResource(player);
+            if (isMatchAborted() || checkAndHandleMatchEnd()) {
+                return;
+            }
+        }
 
         int nextStarter = resolveNextRoundStartIndex();
         if (nextStarter < 0) {
@@ -1001,6 +1173,65 @@ public class MatchManager implements Runnable {
 
         state = ACTION;
         enterTurnStart();
+    }
+
+    private void promptRegroupResource(PlayerInstance player) {
+        if (player.hand.isEmpty()) {
+            transport.sendToPlayer(player.username,
+                    "REGROUP: Your hand is empty — skipping optional resource step.");
+            return;
+        }
+
+        for (PlayerInstance other : players) {
+            if (other != player) {
+                transport.sendToPlayer(other.username,
+                        "REGROUP: Waiting for " + player.username + " to optionally resource a card...");
+            }
+        }
+
+        String msg = "REGROUP: You may choose 1 card from your hand to put into your resources"
+                + " (Current resources: " + player.curResources + "/" + player.totalResources + "):\n"
+                + formatHand(player)
+                + "\nReply with '#target <1-" + player.hand.size() + ">' or '#skip' to decline.";
+
+        List<Integer> choice = promptForIndices(
+                player, player.hand.size(), 1, 1, true, msg);
+        if (choice.isEmpty()) {
+            if (!isMatchAborted()) {
+                transport.sendToPlayer(player.username, "REGROUP: Skipped resourcing a card.");
+                transport.sendToAll("REGROUP: " + player.username + " chose not to resource a card.");
+            }
+            return;
+        }
+
+        CardDefinition chosen = player.hand.get(choice.getFirst());
+        player.resourceCard(chosen);
+
+        transport.sendToPlayer(player.username,
+                "REGROUP: Resourced [" + displayName(chosen) + "] (Resources: "
+                        + player.curResources + "/" + player.totalResources + ")."
+                        + "\nRemaining hand (" + player.hand.size() + " cards):\n"
+                        + (player.hand.isEmpty() ? "  (empty)" : formatHand(player)));
+        transport.sendToAll("REGROUP: " + player.username + " resourced a card (Resources: "
+                + player.curResources + "/" + player.totalResources + ").");
+
+        notifyZoneChange(chosen, player, Zone.HAND, Zone.RESOURCE);
+    }
+
+    private List<PlayerInstance> getAlivePlayersFrom(int startIndex) {
+        int count = players.size();
+        if (count == 0) {
+            return List.of();
+        }
+        int start = Math.floorMod(startIndex, count);
+        List<PlayerInstance> ordered = new ArrayList<>(count);
+        for (int offset = 0; offset < count; offset++) {
+            PlayerInstance candidate = players.get((start + offset) % count);
+            if (isPlayerAlive(candidate)) {
+                ordered.add(candidate);
+            }
+        }
+        return ordered;
     }
 
     // --- State 6: END --------------------------------------------------------
@@ -1036,7 +1267,7 @@ public class MatchManager implements Runnable {
     private boolean isCurrentTurnPlayer(String username) {
         return username != null
                 && !players.isEmpty()
-                && getCurrentPlayer().username.equals(username);
+                && Objects.equals(normalizeUsername(getCurrentPlayer().username), normalizeUsername(username));
     }
 
     private boolean hasTakenInitiative(int playerIndex) {
@@ -1048,7 +1279,7 @@ public class MatchManager implements Runnable {
         for (PlayerInstance player : players) {
             if (isPlayerAlive(player)) {
                 aliveCount++;
-                if (!passedSinceLastAction.contains(player.username)) {
+                if (!passedSinceLastAction.contains(normalizeUsername(player.username))) {
                     return false;
                 }
             }
@@ -1073,6 +1304,10 @@ public class MatchManager implements Runnable {
     }
 
     private boolean checkAndHandleMatchEnd() {
+        if (state == END) {
+            return true;
+        }
+
         List<PlayerInstance> alive = new ArrayList<>();
         for (PlayerInstance player : players) {
             if (isPlayerAlive(player)) {
@@ -1100,6 +1335,779 @@ public class MatchManager implements Runnable {
             }
         }
         return -1;
+    }
+
+    // --- PLAY_CARD -----------------------------------------------------------
+
+    private boolean handlePlayCard(PlayerInstance active) {
+        List<CardDefinition> playable = new ArrayList<>();
+        for (CardDefinition def : active.hand) {
+            if (isCardPlayable(def, active)) {
+                playable.add(def);
+            }
+        }
+
+        if (playable.isEmpty()) {
+            transport.sendToPlayer(active.username,
+                    "PLAY: No playable cards in hand (Resources: "
+                            + active.curResources + "/" + active.totalResources + ").");
+            return false;
+        }
+
+        StringBuilder msg = new StringBuilder("PLAY: Choose a card to play (Resources: ")
+                .append(active.curResources).append("/").append(active.totalResources).append("):");
+        for (int i = 0; i < playable.size(); i++) {
+            msg.append("\n  ").append(i + 1).append(") ")
+                    .append(formatCardDefinition(playable.get(i)));
+        }
+        msg.append("\nReply with '#target <1-").append(playable.size())
+                .append(">' or '#skip' to choose another action.");
+
+        List<Integer> chosenIndices = promptForIndices(
+                active, playable.size(), 1, 1, true, msg.toString());
+        if (chosenIndices.isEmpty()) {
+            if (!isMatchAborted()) {
+                transport.sendToPlayer(active.username, "PLAY: Cancelled.");
+            }
+            return false;
+        }
+
+        CardDefinition chosen = playable.get(chosenIndices.getFirst());
+
+        // Upgrades pick their host before paying resources so #skip cancels cleanly.
+        if (chosen instanceof UpgradeDefinition upgradeDef) {
+            List<UnitInstance> hostCandidates = getLegalUpgradeTargets(upgradeDef, active);
+            if (hostCandidates.isEmpty()) {
+                transport.sendToPlayer(active.username,
+                        "PLAY: No legal unit targets for " + displayName(upgradeDef) + ".");
+                return false;
+            }
+
+            StringBuilder hostMsg = new StringBuilder("PLAY: Choose a unit to attach ")
+                    .append(displayName(upgradeDef)).append(" to:");
+            for (int i = 0; i < hostCandidates.size(); i++) {
+                hostMsg.append("\n  ").append(i + 1).append(") ")
+                        .append(formatCandidate(hostCandidates.get(i), "UNIT"));
+            }
+            hostMsg.append("\nReply with '#target <1-").append(hostCandidates.size())
+                    .append(">' or '#skip' to cancel.");
+
+            List<Integer> hostChoice = promptForIndices(
+                    active, hostCandidates.size(), 1, 1, true, hostMsg.toString());
+            if (hostChoice.isEmpty()) {
+                if (!isMatchAborted()) {
+                    transport.sendToPlayer(active.username, "PLAY: Cancelled.");
+                }
+                return false;
+            }
+
+            UnitInstance host = hostCandidates.get(hostChoice.getFirst());
+
+            // Guard
+            List<ModifierSpec> upgradeModifiers = upgradeDef.getModifiers();
+            if (upgradeModifiers != null) {
+                for (ModifierSpec spec : upgradeModifiers) {
+                    if (spec == null || spec.duration() == null || spec.duration() == WHILE_ATTACHED) {
+                        continue;
+                    }
+                    String stat = spec.stat() == null ? "" : spec.stat().trim().toUpperCase(Locale.ROOT);
+                    if (!"POWER".equals(stat) && !"HEALTH".equals(stat)) {
+                        transport.sendToPlayer(active.username,
+                                "PLAY ERROR: Unknown modifier stat '" + spec.stat()
+                                        + "' on upgrade '" + upgradeDef.getId() + "'.");
+                        return false;
+                    }
+                }
+            }
+
+            CardInstance played;
+            try {
+                played = active.playCard(upgradeDef, host);
+            } catch (InsufficientManaException e) {
+                transport.sendToPlayer(active.username,
+                        "PLAY: Not enough resources for " + displayName(upgradeDef) + ".");
+                return false;
+            }
+
+            if (played instanceof UpgradeInstance upgrade && upgrade.getDefinition().getModifiers() != null) {
+                for (ModifierSpec spec : upgrade.getDefinition().getModifiers()) {
+                    if (spec == null || spec.duration() == null || spec.duration() == WHILE_ATTACHED) {
+                        continue;
+                    }
+                    String stat = spec.stat() == null ? "" : spec.stat().trim().toUpperCase(Locale.ROOT);
+                    Modifier mod = switch (stat) {
+                        case "POWER" -> new Modifier(0, spec.value(), host);
+                        case "HEALTH" -> new Modifier(spec.value(), 0, host);
+                        default -> throw new IllegalArgumentException(
+                                "Unknown modifier stat '" + spec.stat() + "' on upgrade '"
+                                        + upgrade.getDefinition().getId() + "'");
+                    };
+                    addModifier(spec.duration(), mod);
+                }
+            }
+
+            transport.sendToAll("PLAY: " + active.username + " played " + displayName(upgradeDef)
+                    + " onto " + displayName(host.getDefinition())
+                    + " (Resources: " + active.curResources + "/" + active.totalResources + ").");
+            notifyZoneChange(played, Zone.HAND, Zone.BOARD);
+            return true;
+        }
+
+        CardInstance played;
+        try {
+            played = active.playCard(chosen);
+        } catch (InsufficientManaException e) {
+            transport.sendToPlayer(active.username,
+                    "PLAY: Not enough resources for " + displayName(chosen) + ".");
+            return false;
+        }
+
+        if (played instanceof EventInstance event) {
+            transport.sendToAll("PLAY: " + active.username + " played event " + displayName(chosen)
+                    + " (Resources: " + active.curResources + "/" + active.totalResources + ").");
+
+            boolean batchCompleted = false;
+            beginTriggerBatch();
+            try {
+                for (EffectSpec effect : event.getEffects()) {
+                    if (isMatchAborted()) {
+                        return true;
+                    }
+                    AbilityUtils.effectResolution(effect, event, this);
+                }
+                if (isMatchAborted()) {
+                    return true;
+                }
+                event.markResolved();
+
+                // playCard already removed the card from hand, so move directly to discard.
+                Zone originZone = event.getZone();
+                active.discard.add(chosen);
+                event.setZone(Zone.DISCARD);
+                notifyZoneChange(event, originZone, Zone.DISCARD);
+                batchCompleted = true;
+            } finally {
+                endTriggerBatch(batchCompleted);
+            }
+            return true;
+        }
+
+        transport.sendToAll("PLAY: " + active.username + " played " + displayName(chosen)
+                + " (Resources: " + active.curResources + "/" + active.totalResources + ").");
+        notifyZoneChange(played, Zone.HAND, Zone.BOARD);
+        return true;
+    }
+
+    private boolean isCardPlayable(CardDefinition def, PlayerInstance owner) {
+        if (def == null || owner == null || def.getCost() > owner.curResources) {
+            return false;
+        }
+        return switch (def) {
+            case UnitDefinition ignored -> true; // includes ChampionDefinition
+            case ArtifactDefinition ignored -> true;
+            case UpgradeDefinition upgradeDef -> !getLegalUpgradeTargets(upgradeDef, owner).isEmpty();
+            case EventDefinition eventDef -> isEventPlayable(eventDef, owner);
+            default -> false;
+        };
+    }
+
+    private boolean isEventPlayable(EventDefinition eventDef, PlayerInstance owner) {
+        EventInstance preview = new EventInstance(eventDef, Zone.HAND, owner);
+        if (preview.hasTargetFilter()
+                && !hasLegalTargets(preview.getTargetFilter(), "EVERYONE", owner, preview)) {
+            return false;
+        }
+        for (EffectSpec effect : preview.getEffects()) {
+            if (effect == null || effect.optional() || "PREVIOUS_TARGET".equals(effect.defined())) {
+                continue;
+            }
+            if (effect.validTarget() != null
+                    && !effect.validTarget().isBlank()
+                    && !hasLegalTargets(effect.validTarget(), effect.defined(), owner, preview)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private List<UnitInstance> getLegalUpgradeTargets(UpgradeDefinition upgradeDef, PlayerInstance owner) {
+        String filter = upgradeDef.getTargetFilter();
+        String effectiveFilter = (filter == null || filter.isBlank()) ? "UNIT.YOU_CTRL" : filter;
+        return getCandidatesForFilter(effectiveFilter, "EVERYONE", owner, null).stream()
+                .filter(UnitInstance.class::isInstance)
+                .map(UnitInstance.class::cast)
+                .filter(u -> !u.isDead() && u.getZone() == Zone.BOARD)
+                .toList();
+    }
+
+    private boolean hasLegalTargets(String validTarget, String defined, PlayerInstance owner, CardInstance origin) {
+        return !getCandidatesForFilter(validTarget, defined, owner, origin).isEmpty();
+    }
+
+    private boolean isOriginInScope(CardInstance origin, List<Object> definedScope) {
+        if (origin == null || definedScope == null || definedScope.isEmpty()) {
+            return false;
+        }
+        PlayerInstance owner = origin.getOwner();
+        for (Object item : definedScope) {
+            if (item == origin || (owner != null && item == owner)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<Object> getCandidatesForFilter(
+            String validTarget,
+            String defined,
+            PlayerInstance owner,
+            CardInstance origin
+    ) {
+        if (validTarget == null || validTarget.isBlank()) {
+            return List.of();
+        }
+
+        List<Object> definedScope = resolveDefinedScopeOrEmpty(defined, owner, origin);
+
+        if (definedScope.isEmpty()) {
+            return List.of();
+        }
+
+        String target = validTarget.trim();
+        int dotIndex = target.indexOf('.');
+        String baseType = dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target;
+        List<String> modifierList = dotIndex >= 0
+                ? Arrays.stream(target.substring(dotIndex + 1).split("\\+"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList()
+                : List.of();
+
+        return switch (baseType) {
+            case "UNIT" -> filterCardCandidates(expandBoardCards(definedScope, UnitInstance.class), origin, owner, modifierList);
+            case "CHAMPION" -> filterCardCandidates(expandBoardCards(definedScope, ChampionInstance.class), origin, owner, modifierList);
+            case "ARTIFACT" -> filterCardCandidates(expandBoardCards(definedScope, ArtifactInstance.class), origin, owner, modifierList);
+            case "UPGRADE" -> filterCardCandidates(expandBoardCards(definedScope, UpgradeInstance.class), origin, owner, modifierList);
+            case "EVENT" -> filterCardCandidates(expandBoardCards(definedScope, EventInstance.class), origin, owner, modifierList);
+            case "RESOURCE" -> filterCardCandidates(expandResources(definedScope), origin, owner, modifierList);
+            case "PERMANENT" -> filterCardCandidates(expandBoardCards(definedScope, PermanentInstance.class), origin, owner, modifierList);
+            case "CARD" -> filterCardCandidates(expandBoardCards(definedScope, CardInstance.class), origin, owner, modifierList);
+            case "PLAYER" -> filterPlayerCandidates(extractPlayers(definedScope), owner, modifierList);
+            case "HAND" -> filterPlayerCandidates(
+                    extractPlayers(definedScope).stream().filter(p -> !p.hand.isEmpty()).toList(),
+                    owner, modifierList);
+            case "DISCARD" -> filterPlayerCandidates(
+                    extractPlayers(definedScope).stream().filter(p -> !p.discard.isEmpty()).toList(),
+                    owner, modifierList);
+            case "UNIT_OR_PLAYER" -> filterUnitOrPlayerCandidates(definedScope, origin, owner, modifierList);
+            case "SELF" -> origin != null && isOriginInScope(origin, definedScope)
+                    ? filterCardCandidates(List.of(origin), origin, owner, modifierList)
+                    : List.of();
+            default -> List.of();
+        };
+    }
+
+    private <T extends CardInstance> List<Object> filterCardCandidates(
+            List<T> rawCandidates, CardInstance origin, PlayerInstance owner, List<String> modifierList
+    ) {
+        List<T> candidates = new ArrayList<>(rawCandidates);
+        if (modifierList.contains("OTHER") && origin != null) {
+            candidates.remove(origin);
+        }
+        if (modifierList.contains("YOU_CTRL")) {
+            if (owner == null) return List.of();
+            candidates.removeIf(c -> c.getOwner() != owner);
+        }
+        if (modifierList.contains("OPP_CTRL")) {
+            if (owner == null) return List.of();
+            candidates.removeIf(c -> c.getOwner() == owner);
+        }
+        if (modifierList.contains("SELF")) {
+            if (origin == null) {
+                return List.of();
+            }
+            candidates.removeIf(c -> c != origin);
+        }
+        return List.copyOf(candidates);
+    }
+
+    private List<Object> filterPlayerCandidates(
+            List<PlayerInstance> rawCandidates, PlayerInstance owner, List<String> modifierList
+    ) {
+        List<PlayerInstance> candidates = new ArrayList<>(rawCandidates);
+        if (modifierList.contains("YOU_CTRL") || modifierList.contains("YOU")) {
+            if (owner == null) return List.of();
+            candidates.removeIf(p -> p != owner);
+        }
+        if (modifierList.contains("OPP_CTRL") || modifierList.contains("OPP") || modifierList.contains("OTHER")) {
+            if (owner == null) return List.of();
+            candidates.removeIf(p -> p == owner);
+        }
+        return List.copyOf(candidates);
+    }
+
+    private List<Object> filterUnitOrPlayerCandidates(
+            List<Object> definedScope, CardInstance origin, PlayerInstance owner, List<String> modifierList
+    ) {
+        List<Object> candidates = new ArrayList<>();
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Object item : definedScope) {
+            if (item instanceof PlayerInstance player) {
+                if (seen.add(player)) candidates.add(player);
+                for (CardInstance card : player.board) {
+                    if (card instanceof UnitInstance unit && seen.add(unit)) candidates.add(unit);
+                }
+            } else if (item instanceof UnitInstance unit && seen.add(unit)) {
+                candidates.add(unit);
+            }
+        }
+        if (modifierList.contains("OTHER") && origin != null) {
+            candidates.remove(origin);
+        }
+        if (modifierList.contains("YOU_CTRL")) {
+            if (owner == null) return List.of();
+            candidates.removeIf(item -> item instanceof PlayerInstance p
+                    ? p != owner
+                    : ((CardInstance) item).getOwner() != owner);
+        }
+        if (modifierList.contains("OPP_CTRL")) {
+            if (owner == null) return List.of();
+            candidates.removeIf(item -> item instanceof PlayerInstance p
+                    ? p == owner
+                    : ((CardInstance) item).getOwner() == owner);
+        }
+        if (modifierList.contains("SELF")) {
+            if (origin == null) {
+                return List.of();
+            }
+            candidates.removeIf(c -> c != origin);
+        }
+        return List.copyOf(candidates);
+    }
+
+    private String displayName(CardDefinition def) {
+        if (def == null) {
+            return "Unknown card";
+        }
+        return def.getName() != null ? def.getName() : def.getId();
+    }
+
+    // --- ATTACK --------------------------------------------------------------
+
+    private boolean handleAttack(PlayerInstance active) {
+        List<UnitInstance> attackers = CombatResolver.getLegalAttackers(active);
+        if (attackers.isEmpty()) {
+            transport.sendToPlayer(active.username,
+                    "ATTACK: You have no legal attackers on board.");
+            return false;
+        }
+
+        // 1. Choose an attacker.
+        StringBuilder atkMsg = new StringBuilder("ATTACK: Choose a unit to attack with:");
+        for (int i = 0; i < attackers.size(); i++) {
+            atkMsg.append("\n  ").append(i + 1).append(") ")
+                    .append(formatCandidate(attackers.get(i), "UNIT"));
+        }
+        atkMsg.append("\nReply with '#target <1-").append(attackers.size())
+                .append(">' or '#skip' to choose another action.");
+
+        List<Integer> atkChoice = promptForIndices(
+                active, attackers.size(), 1, 1, true, atkMsg.toString());
+        if (atkChoice.isEmpty()) {
+            if (!isMatchAborted()) {
+                transport.sendToPlayer(active.username, "ATTACK: Cancelled.");
+            }
+            return false;
+        }
+
+        UnitInstance attacker = attackers.get(atkChoice.getFirst());
+
+        // 2. Build legal targets across all alive opponents.
+        List<Object> targets = new ArrayList<>();
+        for (PlayerInstance opponent : players) {
+            if (opponent == active || !isPlayerAlive(opponent)) {
+                continue;
+            }
+            if (CombatResolver.canAttack(attacker, opponent)) {
+                targets.add(opponent);
+            }
+            targets.addAll(CombatResolver.getLegalUnitTargets(attacker, opponent));
+        }
+
+        if (targets.isEmpty()) {
+            transport.sendToPlayer(active.username,
+                    "ATTACK: No legal targets for " + displayName(attacker.getDefinition()) + ".");
+            return false;
+        }
+
+        StringBuilder tgtMsg = new StringBuilder("ATTACK: Choose a target for ")
+                .append(displayName(attacker.getDefinition())).append(":");
+        for (int i = 0; i < targets.size(); i++) {
+            Object candidate = targets.get(i);
+            String baseType = candidate instanceof PlayerInstance ? "PLAYER" : "UNIT";
+            tgtMsg.append("\n  ").append(i + 1).append(") ")
+                    .append(formatCandidate(candidate, baseType));
+        }
+        tgtMsg.append("\nReply with '#target <1-").append(targets.size())
+                .append(">' or '#skip' to cancel.");
+
+        List<Integer> tgtChoice = promptForIndices(
+                active, targets.size(), 1, 1, true, tgtMsg.toString());
+        if (tgtChoice.isEmpty()) {
+            if (!isMatchAborted()) {
+                transport.sendToPlayer(active.username, "ATTACK: Cancelled.");
+            }
+            return false;
+        }
+
+        Object target = targets.get(tgtChoice.getFirst());
+
+        // 3. Resolve combat inside a trigger batch so lethal damage sweeps cleanly afterward.
+        boolean batchCompleted = false;
+        beginTriggerBatch();
+        try {
+            CombatResolver.CombatResult result;
+            if (target instanceof PlayerInstance defendingPlayer) {
+                result = CombatResolver.resolveAttack(attacker, defendingPlayer);
+                if (!result.executed()) {
+                    transport.sendToPlayer(active.username, "ATTACK: Illegal attack.");
+                    return false;
+                }
+                transport.sendToAll("ATTACK: " + active.username + "'s "
+                        + displayName(attacker.getDefinition()) + " attacked "
+                        + defendingPlayer.username + " for "
+                        + result.damageToDefendingPlayer() + " damage"
+                        + (result.attackerLifelinkHealed() > 0
+                        ? " (healed " + active.username + " for " + result.attackerLifelinkHealed() + ")"
+                        : "")
+                        + ".");
+            } else if (target instanceof UnitInstance defenderUnit) {
+                result = CombatResolver.resolveAttack(attacker, defenderUnit);
+                if (!result.executed()) {
+                    transport.sendToPlayer(active.username, "ATTACK: Illegal attack.");
+                    return false;
+                }
+                StringBuilder summary = new StringBuilder("ATTACK: ")
+                        .append(active.username).append("'s ")
+                        .append(displayName(attacker.getDefinition()))
+                        .append(" attacked ")
+                        .append(defenderUnit.getOwner().username).append("'s ")
+                        .append(displayName(defenderUnit.getDefinition()))
+                        .append(" — dealt ").append(result.damageToDefenderUnit())
+                        .append(" to defender");
+                if (result.damageToDefendingPlayer() > 0) {
+                    summary.append(", ").append(result.damageToDefendingPlayer()).append(" trample to ")
+                            .append(defenderUnit.getOwner().username);
+                }
+                if (result.damageToAttacker() > 0) {
+                    summary.append(", took ").append(result.damageToAttacker()).append(" in return");
+                }
+                if (result.attackerLifelinkHealed() > 0) {
+                    summary.append(", ").append(active.username).append(" healed ")
+                            .append(result.attackerLifelinkHealed());
+                }
+                if (result.defenderLifelinkHealed() > 0) {
+                    summary.append(", ").append(defenderUnit.getOwner().username).append(" healed ")
+                            .append(result.defenderLifelinkHealed());
+                }
+                summary.append('.');
+                transport.sendToAll(summary.toString());
+            } else {
+                return false;
+            }
+            batchCompleted = true;
+        } finally {
+            endTriggerBatch(batchCompleted);
+        }
+        return true;
+    }
+
+    // --- USE_ABILITY ---------------------------------------------------------
+
+    private record ActivatableChoice(PermanentInstance source, ActivatedAbilitySpec spec) {}
+
+    private boolean handleUseAbility(PlayerInstance active) {
+        List<ActivatableChoice> choices = new ArrayList<>();
+
+        for (CardInstance card : active.board) {
+            if (card instanceof PermanentInstance perm && perm.getZone() == Zone.BOARD) {
+                for (ActivatedAbilitySpec spec : perm.getActivatableAbilities()) {
+                    if (isActivatedAbilityUsable(spec, perm, active)) {
+                        choices.add(new ActivatableChoice(perm, spec));
+                    }
+                }
+            }
+        }
+        for (ResourceInstance resource : active.resources) {
+            if (resource.getZone() == Zone.RESOURCE) {
+                for (ActivatedAbilitySpec spec : resource.getActivatableAbilities()) {
+                    if (isActivatedAbilityUsable(spec, resource, active)) {
+                        choices.add(new ActivatableChoice(resource, spec));
+                    }
+                }
+            }
+        }
+
+        if (choices.isEmpty()) {
+            transport.sendToPlayer(active.username,
+                    "ABILITY: You have no usable activated abilities right now.");
+            return false;
+        }
+
+        StringBuilder msg = new StringBuilder("ABILITY: Choose an activated ability to use (Resources: ")
+                .append(active.curResources).append("/").append(active.totalResources).append("):");
+        for (int i = 0; i < choices.size(); i++) {
+            ActivatableChoice choice = choices.get(i);
+            String desc = (choice.spec().description() != null && !choice.spec().description().isBlank())
+                    ? choice.spec().description()
+                    : choice.spec().execute().api();
+            msg.append("\n  ").append(i + 1).append(") ")
+                    .append(displayName(choice.source().getDefinition()))
+                    .append(" — ").append(desc)
+                    .append(formatAbilityCost(choice.spec().cost()));
+        }
+        msg.append("\nReply with '#target <1-").append(choices.size())
+                .append(">' or '#skip' to choose another action.");
+
+        List<Integer> picked = promptForIndices(
+                active, choices.size(), 1, 1, true, msg.toString());
+        if (picked.isEmpty()) {
+            if (!isMatchAborted()) {
+                transport.sendToPlayer(active.username, "ABILITY: Cancelled.");
+            }
+            return false;
+        }
+
+        ActivatableChoice chosen = choices.get(picked.getFirst());
+        PermanentInstance source = chosen.source();
+        ActivatedAbilitySpec spec = chosen.spec();
+        CostSpec cost = spec.cost();
+
+        // Snapshot sacrifice candidates, excluding any choice that would leave
+        // a mandatory effect with zero legal targets after the sacrifice resolves.
+        PermanentInstance sacrificeTarget = null;
+        if (hasSacrificeCost(cost)) {
+            List<PermanentInstance> sacCandidates = getLegalSacrificeCandidates(spec, source, active);
+            if (sacCandidates.isEmpty()) {
+                transport.sendToPlayer(active.username,
+                        "ABILITY: No legal permanents to sacrifice for this ability.");
+                return false;
+            }
+            if (sacCandidates.size() == 1) {
+                sacrificeTarget = sacCandidates.getFirst();
+            } else {
+                StringBuilder sacMsg = new StringBuilder("ABILITY: Choose a permanent to sacrifice for ")
+                        .append(displayName(source.getDefinition())).append(":");
+                for (int i = 0; i < sacCandidates.size(); i++) {
+                    sacMsg.append("\n  ").append(i + 1).append(") ")
+                            .append(formatCandidate(sacCandidates.get(i), "PERMANENT"));
+                }
+                sacMsg.append("\nReply with '#target <1-").append(sacCandidates.size())
+                        .append(">' or '#skip' to cancel.");
+
+                List<Integer> sacChoice = promptForIndices(
+                        active, sacCandidates.size(), 1, 1, true, sacMsg.toString());
+                if (sacChoice.isEmpty()) {
+                    if (!isMatchAborted()) {
+                        transport.sendToPlayer(active.username, "ABILITY: Cancelled.");
+                    }
+                    return false;
+                }
+                sacrificeTarget = sacCandidates.get(sacChoice.getFirst());
+            }
+        }
+
+        boolean batchCompleted = false;
+        beginTriggerBatch();
+        try {
+            if (cost != null) {
+                if (cost.resources() > 0) {
+                    active.useResources(cost.resources());
+                }
+                if (cost.exhaust()) {
+                    source.tap();
+                }
+                if (sacrificeTarget != null) {
+                    movePermanentToDiscard(sacrificeTarget);
+                }
+            }
+
+            String desc = (spec.description() != null && !spec.description().isBlank())
+                    ? spec.description()
+                    : spec.execute().api();
+            transport.sendToAll("ABILITY: " + active.username + " activated "
+                    + displayName(source.getDefinition()) + " — " + desc + ".");
+
+            AbilityUtils.effectResolution(spec.execute(), source, this);
+            batchCompleted = true;
+        } finally {
+            endTriggerBatch(batchCompleted);
+        }
+        return true;
+    }
+
+    private boolean isActivatedAbilityUsable(ActivatedAbilitySpec spec, PermanentInstance source, PlayerInstance owner) {
+        if (spec == null || spec.execute() == null || !source.canActivateAbility(spec)) {
+            return false;
+        }
+        if (hasSacrificeCost(spec.cost())) {
+            return !getLegalSacrificeCandidates(spec, source, owner).isEmpty();
+        }
+        EffectSpec effect = spec.execute();
+        if (requiresBoardTargets(effect)
+                && !hasLegalTargets(effect.validTarget(), effect.defined(), owner, source)) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean hasSacrificeCost(CostSpec cost) {
+        return cost != null && cost.sacrifice() != null && !cost.sacrifice().isBlank();
+    }
+
+    private List<PermanentInstance> getLegalSacrificeCandidates(
+            ActivatedAbilitySpec spec,
+            PermanentInstance source,
+            PlayerInstance owner
+    ) {
+        CostSpec cost = spec.cost();
+        if (!hasSacrificeCost(cost)) {
+            return List.of();
+        }
+        String sacFilter = cost.sacrifice().trim();
+        List<PermanentInstance> rawCandidates;
+        if ("SELF".equalsIgnoreCase(sacFilter)
+                || "CARD.SELF".equalsIgnoreCase(sacFilter)
+                || "PERMANENT.SELF".equalsIgnoreCase(sacFilter)) {
+            rawCandidates = List.of(source);
+        } else {
+            rawCandidates = getCandidatesForFilter(sacFilter, "YOU", owner, source).stream()
+                    .filter(PermanentInstance.class::isInstance)
+                    .map(PermanentInstance.class::cast)
+                    .toList();
+        }
+        if (rawCandidates.isEmpty()) {
+            return List.of();
+        }
+
+        EffectSpec effect = spec.execute();
+        if (!requiresBoardTargets(effect)) {
+            return rawCandidates;
+        }
+
+        List<Object> preSacTargets = getCandidatesForFilter(
+                effect.validTarget(), effect.defined(), owner, source);
+        return rawCandidates.stream()
+                .filter(sac -> hasRemainingTargetAfterSacrifice(preSacTargets, sac)
+                        || sacrificeCreatesDiscardTarget(effect, sac, owner, source))
+                .toList();
+    }
+
+    private boolean sacrificeCreatesDiscardTarget(
+            EffectSpec effect,
+            PermanentInstance sacrificed,
+            PlayerInstance owner,
+            CardInstance source
+    ) {
+        if (effect == null || sacrificed == null || sacrificed.getOwner() == null) {
+            return false;
+        }
+        String validTarget = effect.validTarget();
+        if (validTarget == null || validTarget.isBlank()) {
+            return false;
+        }
+        String target = validTarget.trim();
+        int dotIndex = target.indexOf('.');
+        String baseType = dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target;
+        if (!"DISCARD".equals(baseType)) {
+            return false;
+        }
+        List<String> modifierList = dotIndex >= 0
+                ? Arrays.stream(target.substring(dotIndex + 1).split("\\+"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList()
+                : List.of();
+
+        List<Object> definedScope = resolveDefinedScopeOrEmpty(effect.defined(), owner, source);
+        PlayerInstance sacOwner = sacrificed.getOwner();
+        boolean inScope = false;
+        for (Object item : definedScope) {
+            if (item == sacOwner) {
+                inScope = true;
+                break;
+            }
+        }
+        if (!inScope) {
+            return false;
+        }
+        if ((modifierList.contains("YOU_CTRL") || modifierList.contains("YOU"))
+                && (owner == null || sacOwner != owner)) {
+            return false;
+        }
+        if ((modifierList.contains("OPP_CTRL") || modifierList.contains("OPP") || modifierList.contains("OTHER"))
+                && (owner == null || sacOwner == owner)) {
+            return false;
+        }
+        return true;
+    }
+
+    private List<Object> resolveDefinedScopeOrEmpty(String defined, PlayerInstance owner, CardInstance origin) {
+        if (defined == null || "EVERYONE".equals(defined)) {
+            return List.copyOf(players);
+        }
+        return switch (defined) {
+            case "YOU" -> owner != null ? List.of(owner) : List.of();
+            case "SELF" -> origin != null ? List.of(origin) : List.of();
+            case "ALL_OPPONENTS" -> owner == null
+                    ? List.of()
+                    : players.stream().filter(p -> p != owner).<Object>map(p -> p).toList();
+            case "ATTACHED" -> (origin instanceof UpgradeInstance upg && upg.holder != null)
+                    ? List.of(upg.holder)
+                    : List.of();
+            default -> List.of();
+        };
+    }
+
+    private boolean requiresBoardTargets(EffectSpec effect) {
+        return effect != null
+                && !effect.optional()
+                && !"PREVIOUS_TARGET".equals(effect.defined())
+                && effect.validTarget() != null
+                && !effect.validTarget().isBlank();
+    }
+
+    private boolean hasRemainingTargetAfterSacrifice(
+            List<Object> preSacTargets,
+            PermanentInstance sacrificed
+    ) {
+        for (Object candidate : preSacTargets) {
+            if (candidate == sacrificed) {
+                continue;
+            }
+            if (candidate instanceof UpgradeInstance upgrade && upgrade.holder == sacrificed) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private String formatAbilityCost(CostSpec cost) {
+        if (cost == null) {
+            return "";
+        }
+        List<String> parts = new ArrayList<>();
+        if (cost.resources() > 0) {
+            parts.add(cost.resources() + " res");
+        }
+        if (cost.exhaust()) {
+            parts.add("tap");
+        }
+        if (cost.sacrifice() != null && !cost.sacrifice().isBlank()) {
+            parts.add("sac " + cost.sacrifice().trim());
+        }
+        return parts.isEmpty() ? "" : " [Cost: " + String.join(", ", parts) + "]";
     }
 
     // --- Target Resolution ---------------------------------------------------
@@ -1190,6 +2198,19 @@ public class MatchManager implements Runnable {
             case "UNIT_OR_PLAYER" -> selectUnitOrPlayerTargets(
                     definedScope, origin, owner, modifierList, effect, baseType);
 
+            case "SELF" -> {
+                if (origin == null || !isOriginInScope(origin, definedScope)) {
+                    yield List.of();
+                }
+                List<Object> selfCandidates = filterCardCandidates(List.of(origin), origin, owner, modifierList);
+                if (selfCandidates.isEmpty()) {
+                    yield List.of();
+                }
+                yield effect.optional()
+                        ? promptSingleTarget(owner, selfCandidates, effect, "this card", baseType)
+                        : selfCandidates;
+            }
+
             default -> throw new IllegalArgumentException("Unknown validTarget type: " + baseType);
         };
     }
@@ -1254,13 +2275,19 @@ public class MatchManager implements Runnable {
             }
             candidates.removeIf(c -> c.getOwner() == owner);
         }
-
+        if (modifierList.contains("SELF")) {
+            if (origin == null) {
+                return List.of();
+            }
+            candidates.removeIf(c -> c != origin);
+        }
         if (candidates.isEmpty()) {
             return List.of();
         }
         if (modifierList.contains("ALL")) {
             return List.copyOf(candidates);
         }
+
         return promptSingleTarget(owner, candidates, effect, promptLabel, baseType);
     }
 
@@ -1345,13 +2372,19 @@ public class MatchManager implements Runnable {
                     ? p == owner
                     : ((CardInstance) item).getOwner() == owner);
         }
-
+        if (modifierList.contains("SELF")) {
+            if (origin == null) {
+                return List.of();
+            }
+            candidates.removeIf(c -> c != origin);
+        }
         if (candidates.isEmpty()) {
             return List.of();
         }
         if (modifierList.contains("ALL")) {
             return List.copyOf(candidates);
         }
+
         return promptSingleTarget(owner, candidates, effect, "a unit or player", baseType);
     }
 
@@ -1383,9 +2416,8 @@ public class MatchManager implements Runnable {
             this.pendingTargetChoice = pending;
         }
 
-        transport.sendToPlayer(chooser.username, promptMessage);
-
         try {
+            transport.sendToPlayer(chooser.username, promptMessage);
             List<Integer> chosen = pending.future().get();
             if (chosen == null || chosen.isEmpty()) {
                 return List.of();
@@ -1668,6 +2700,43 @@ public class MatchManager implements Runnable {
         }
     }
 
+    // --- Tokens --------------------------------------------------------------
+
+    public CardInstance spawnToken(String tokenId, PlayerInstance owner) {
+        if (tokenId == null || tokenId.isBlank()) {
+            throw new IllegalArgumentException("CREATE requires a non-blank tokenId");
+        }
+        if (owner == null) {
+            throw new IllegalArgumentException("Cannot spawn token for null owner");
+        }
+
+        CardDefinition def;
+        synchronized (registryLock) {
+            if (cardRegistry == null) {
+                throw new IllegalStateException("CardRegistry is not loaded");
+            }
+            def = cardRegistry.get(tokenId);
+        }
+
+        PermanentInstance token = switch (def) {
+            case ChampionDefinition champDef -> new ChampionInstance(champDef, owner);
+            case UnitDefinition unitDef -> new UnitInstance(unitDef, owner);
+            case ArtifactDefinition artifactDef -> new ArtifactInstance(artifactDef, owner);
+            default -> throw new UnsupportedOperationException(
+                    "Cannot spawn non-standalone card type '" + def.getCardType()
+                            + "' for tokenId: " + tokenId);
+        };
+
+        owner.board.add(token);
+        String name = def.getName() != null ? def.getName() : def.getId();
+        transport.sendToAll("TOKEN: " + owner.username + " created " + name + ".");
+
+        // Passing origin = null triggers "enters BOARD from any zone" checks,
+        // without falsely firing "HAND -> BOARD" (played from hand) quests.
+        notifyZoneChange(token, null, Zone.BOARD);
+        return token;
+    }
+
     // --- Champions -----------------------------------------------------------
 
     public int getGlobalChampionProgress(PlayerInstance player, String championId) {
@@ -1679,52 +2748,515 @@ public class MatchManager implements Runnable {
                 .getOrDefault(championId, 0);
     }
 
+    // --- Zone Transitions (called by AbilityUtils) ---------------------------
+
+    public boolean movePermanentToDiscard(PermanentInstance perm) {
+        return movePermanentsToZone(perm == null ? List.of() : List.of(perm), Zone.DISCARD);
+    }
+
+    public boolean movePermanentToExile(PermanentInstance perm) {
+        return movePermanentsToZone(perm == null ? List.of() : List.of(perm), Zone.EXILE);
+    }
+
+    public boolean movePermanentsToDiscard(Collection<? extends PermanentInstance> perms) {
+        return movePermanentsToZone(perms, Zone.DISCARD);
+    }
+
+    public boolean movePermanentsToExile(Collection<? extends PermanentInstance> perms) {
+        return movePermanentsToZone(perms, Zone.EXILE);
+    }
+
+    private boolean movePermanentsToZone(Collection<? extends PermanentInstance> perms, Zone targetZone) {
+        if (targetZone != Zone.DISCARD && targetZone != Zone.EXILE) {
+            throw new IllegalArgumentException("Unsupported permanent destination zone: " + targetZone);
+        }
+        if (perms == null || perms.isEmpty()) {
+            return false;
+        }
+
+        Set<PermanentInstance> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<PermanentInstance> resourceTargets = new ArrayList<>();
+        List<PermanentInstance> boardTargets = new ArrayList<>();
+        for (PermanentInstance perm : perms) {
+            if (perm == null || perm.getOwner() == null || !seen.add(perm)) {
+                continue;
+            }
+            Zone origin = perm.getZone();
+            if (origin == Zone.RESOURCE) {
+                resourceTargets.add(perm);
+            } else if (origin == Zone.BOARD) {
+                boardTargets.add(perm);
+            }
+        }
+        if (resourceTargets.isEmpty() && boardTargets.isEmpty()) {
+            return false;
+        }
+
+        // Snapshot all boards and triggers before any removal so simultaneous
+        // removals, cascaded upgrades, and granted death triggers are captured.
+        Map<PlayerInstance, List<CardInstance>> boardBefore = boardTargets.isEmpty()
+                ? Map.of()
+                : snapshotBoards();
+        Map<CardInstance, List<TriggerSpec>> triggerSnapshots = boardTargets.isEmpty()
+                ? new IdentityHashMap<>()
+                : snapshotAllBoardTriggers(boardBefore);
+
+        List<PendingZoneTransition> resourceRemovals = new ArrayList<>(resourceTargets.size());
+        for (PermanentInstance perm : resourceTargets) {
+            List<TriggerSpec> permTriggers = snapshotTriggers(perm);
+            if (targetZone == Zone.DISCARD) {
+                perm.discardCard();
+            } else {
+                perm.exileCard();
+            }
+            if (perm.getZone() == targetZone) {
+                resourceRemovals.add(new PendingZoneTransition(
+                        perm, perm.getDefinition(), perm.getOwner(), Zone.RESOURCE, targetZone, permTriggers));
+            }
+        }
+
+        for (PermanentInstance perm : boardTargets) {
+            if (perm.getZone() != Zone.BOARD) {
+                continue;
+            }
+            triggerSnapshots.computeIfAbsent(perm, this::snapshotTriggers);
+            if (targetZone == Zone.DISCARD) {
+                perm.discardCard();
+            } else {
+                perm.exileCard();
+            }
+        }
+
+        List<PendingZoneTransition> allTransitions = new ArrayList<>();
+        if (!boardTargets.isEmpty()) {
+            List<PendingZoneTransition> boardRemovals = collectBoardRemovals(boardBefore, triggerSnapshots);
+            Set<CardInstance> recorded = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (PendingZoneTransition t : boardRemovals) {
+                recorded.add(t.instance());
+            }
+            allTransitions.addAll(boardRemovals);
+            for (PermanentInstance perm : boardTargets) {
+                if (perm.getZone() == targetZone && recorded.add(perm)) {
+                    allTransitions.add(new PendingZoneTransition(
+                            perm, perm.getDefinition(), perm.getOwner(), Zone.BOARD, targetZone,
+                            triggerSnapshots.getOrDefault(perm, List.of())));
+                }
+            }
+        }
+        allTransitions.addAll(resourceRemovals);
+
+        recordZoneChanges(allTransitions);
+        flushTriggersIfReady();
+        return !allTransitions.isEmpty();
+    }
+
+    public boolean discardFromHand(PlayerInstance player, CardDefinition card) {
+        if (player == null || card == null) {
+            return false;
+        }
+        if (player.discardCard(card)) {
+            recordZoneChange(card, player, Zone.HAND, Zone.DISCARD, null, List.of());
+            flushTriggersIfReady();
+            return true;
+        }
+        return false;
+    }
+
+    public boolean exileFromZone(PlayerInstance player, CardDefinition card, Zone origin) {
+        if (player == null || card == null || origin == null) {
+            return false;
+        }
+        if (player.exileCard(card, origin)) {
+            recordZoneChange(card, player, origin, Zone.EXILE, null, List.of());
+            flushTriggersIfReady();
+            return true;
+        }
+        return false;
+    }
+
+    public void millCards(PlayerInstance player, int count) {
+        if (player == null || count <= 0) {
+            return;
+        }
+        int beforeSize = player.discard.size();
+        player.millCards(count);
+        for (int i = beforeSize; i < player.discard.size(); i++) {
+            recordZoneChange(player.discard.get(i), player, Zone.DECK, Zone.DISCARD, null, List.of());
+        }
+        flushTriggersIfReady();
+    }
+
+    // --- Death Sweeps & Trigger Dispatch -------------------------------------
+
+    private void beginTriggerBatch() {
+        triggerBatchDepth++;
+    }
+
+    private void endTriggerBatch() {
+        endTriggerBatch(true);
+    }
+
+    private void endTriggerBatch(boolean flush) {
+        if (triggerBatchDepth > 0) {
+            triggerBatchDepth--;
+        }
+        if (!flush) {
+            triggerQueue.clear();
+        } else if (triggerBatchDepth == 0) {
+            if (isMatchAborted()) {
+                triggerQueue.clear();
+            } else {
+                flushTriggersIfReady();
+            }
+        }
+    }
+
+    private void flushTriggersIfReady() {
+        if (drainingTriggers || triggerBatchDepth > 0 || isMatchAborted()) {
+            return;
+        }
+        drainingTriggers = true;
+        int resolvedCount = 0;
+        try {
+            while (!isMatchAborted()) {
+                sweepDeadCards();
+                checkAndApplyLevelUps();
+                if (checkAndHandleMatchEnd()) {
+                    triggerQueue.clear();
+                    return;
+                }
+
+                QueuedTrigger next = triggerQueue.pollFirst();
+                if (next == null) {
+                    break;
+                }
+
+                if (++resolvedCount > MAX_TRIGGER_RESOLUTIONS) {
+                    transport.sendToAll("MATCH: Trigger loop cap reached ("
+                            + MAX_TRIGGER_RESOLUTIONS + "). Stopping pending triggers.");
+                    triggerQueue.clear();
+                    break;
+                }
+
+                resolveQueuedTrigger(next);
+            }
+        } finally {
+            drainingTriggers = false;
+            if (isMatchAborted()) {
+                triggerQueue.clear();
+            }
+        }
+    }
+
+    private void sweepDeadCards() {
+        List<PendingZoneTransition> allTransitions = new ArrayList<>();
+        int maxPasses = 50;
+
+        for (int pass = 0; pass < maxPasses; pass++) {
+            Map<PlayerInstance, List<CardInstance>> boardBefore = snapshotBoards();
+            Map<CardInstance, List<TriggerSpec>> triggerSnapshots = snapshotAllBoardTriggers(boardBefore);
+            boolean anyRemoved = false;
+
+            // 1. Discard all dead units currently on board (APNAP order).
+            for (PlayerInstance player : apnapPlayers()) {
+                for (CardInstance card : boardBefore.getOrDefault(player, List.of())) {
+                    if (card instanceof UnitInstance unit
+                            && unit.isDead()
+                            && unit.getZone() == Zone.BOARD
+                            && unit.getOwner() != null
+                            && unit.getOwner().board.contains(unit)) {
+                        unit.discardCard();
+                        transport.sendToAll("DEATH: " + unit.getOwner().username + "'s "
+                                + displayName(unit.getDefinition()) + " died.");
+                        anyRemoved = true;
+                    }
+                }
+            }
+
+            // 2. Clean up any orphaned upgrades still on board (if a host's discardCard() didn't cascade them).
+            for (PlayerInstance player : apnapPlayers()) {
+                for (CardInstance card : List.copyOf(player.board)) {
+                    if (card instanceof UpgradeInstance upgrade
+                            && upgrade.getZone() == Zone.BOARD
+                            && (upgrade.holder == null
+                            || upgrade.holder.isDead()
+                            || upgrade.holder.getZone() != Zone.BOARD)) {
+                        upgrade.discardCard();
+                        anyRemoved = true;
+                    }
+                }
+            }
+
+            if (!anyRemoved) {
+                break;
+            }
+
+            allTransitions.addAll(collectBoardRemovals(boardBefore, triggerSnapshots));
+        }
+
+        // Record zone changes after the sweep so simultaneous deaths share one state check.
+        recordZoneChanges(allTransitions);
+    }
+
+    private void firePhaseTriggers(String phase, PlayerInstance turnOwner) {
+        if (phase == null || phase.isBlank() || isMatchAborted()) {
+            return;
+        }
+
+        List<PlayerInstance> scope = (turnOwner != null && !TURN_TRIGGERS_WATCH_ALL_BOARDS)
+                ? List.of(turnOwner)
+                : apnapPlayers();
+
+        for (PlayerInstance viewer : scope) {
+            for (CardInstance card : List.copyOf(viewer.board)) {
+                if (!(card instanceof PermanentInstance perm)
+                        || perm instanceof UpgradeInstance
+                        || perm.getZone() != Zone.BOARD) {
+                    continue;
+                }
+                if (perm instanceof UnitInstance unit && unit.isDead()) {
+                    continue;
+                }
+                for (TriggerSpec spec : snapshotTriggers(perm)) {
+                    if (spec != null
+                            && "PHASE".equals(spec.mode())
+                            && phase.equals(spec.phase())
+                            && spec.triggerZones().contains(Zone.BOARD)
+                            && spec.execute() != null) {
+                        triggerQueue.addLast(new QueuedTrigger(spec, perm, viewer));
+                    }
+                }
+            }
+        }
+    }
+
+    private void resolveQueuedTrigger(QueuedTrigger entry) {
+        if (entry == null || entry.spec() == null || entry.spec().execute() == null || isMatchAborted()) {
+            return;
+        }
+        if (entry.spec().optional()) {
+            if (!canTriggerEffectAct(entry.spec().execute(), entry.owner(), entry.origin(), false)) {
+                return;
+            }
+            if (!confirmOptionalTrigger(entry)) {
+                return;
+            }
+        }
+        if (isMatchAborted()) {
+            return;
+        }
+
+        String sourceName = displayName(entry.origin().getDefinition());
+        String desc = (entry.spec().description() != null && !entry.spec().description().isBlank())
+                ? entry.spec().description()
+                : entry.spec().execute().api();
+        transport.sendToAll("TRIGGER: " + entry.owner().username + "'s " + sourceName + " — " + desc);
+
+        AbilityUtils.effectResolution(entry.spec().execute(), entry.origin(), this);
+    }
+
+    private boolean canTriggerEffectAct(
+            EffectSpec effect,
+            PlayerInstance owner,
+            CardInstance origin,
+            boolean hasPreviousTargets
+    ) {
+        if (effect == null) {
+            return false;
+        }
+        boolean mainCanTarget;
+        if ("PREVIOUS_TARGET".equals(effect.defined())) {
+            mainCanTarget = hasPreviousTargets;
+        } else if (effect.validTarget() != null) {
+            mainCanTarget = !effect.validTarget().isBlank()
+                    && hasLegalTargets(effect.validTarget(), effect.defined(), owner, origin);
+        } else {
+            mainCanTarget = effect.defined() != null
+                    && !resolveDefinedScope(effect.defined(), origin).isEmpty();
+        }
+        if (mainCanTarget) {
+            return true;
+        }
+        return canTriggerEffectAct(effect.subAbility(), owner, origin, false);
+    }
+
+    private boolean confirmOptionalTrigger(QueuedTrigger entry) {
+        String sourceName = displayName(entry.origin().getDefinition());
+        String desc = (entry.spec().description() != null && !entry.spec().description().isBlank())
+                ? entry.spec().description()
+                : "Resolve triggered ability";
+        String msg = "TRIGGER: Optional trigger from " + sourceName + " — " + desc
+                + "\n  1) Yes (resolve)"
+                + "\n  2) No (decline)"
+                + "\nReply with '#target <1-2>' or '#skip'.";
+        List<Integer> choice = promptForIndices(entry.owner(), 2, 1, 1, true, msg);
+        return !choice.isEmpty() && choice.getFirst() == 0;
+    }
+
+    private List<PlayerInstance> apnapPlayers() {
+        int count = players.size();
+        if (count == 0) {
+            return List.of();
+        }
+        int start = Math.floorMod(activePlayerIndex, count);
+        List<PlayerInstance> ordered = new ArrayList<>(count);
+        for (int offset = 0; offset < count; offset++) {
+            ordered.add(players.get((start + offset) % count));
+        }
+        return ordered;
+    }
+
+    private Map<PlayerInstance, List<CardInstance>> snapshotBoards() {
+        Map<PlayerInstance, List<CardInstance>> snapshot = new IdentityHashMap<>();
+        for (PlayerInstance player : players) {
+            snapshot.put(player, new ArrayList<>(player.board));
+        }
+        return snapshot;
+    }
+
+    private Map<CardInstance, List<TriggerSpec>> snapshotAllBoardTriggers(
+            Map<PlayerInstance, List<CardInstance>> boardBefore
+    ) {
+        Map<CardInstance, List<TriggerSpec>> triggers = new IdentityHashMap<>();
+        for (List<CardInstance> board : boardBefore.values()) {
+            for (CardInstance card : board) {
+                triggers.put(card, snapshotTriggers(card));
+            }
+        }
+        return triggers;
+    }
+
+    private List<TriggerSpec> snapshotTriggers(CardInstance card) {
+        if (card instanceof PermanentInstance perm && !(perm instanceof UpgradeInstance)) {
+            List<TriggerSpec> triggers = perm.getTriggers();
+            return (triggers == null || triggers.isEmpty()) ? List.of() : List.copyOf(triggers);
+        }
+        return List.of();
+    }
+
+    private List<PendingZoneTransition> collectBoardRemovals(
+            Map<PlayerInstance, List<CardInstance>> boardBefore,
+            Map<CardInstance, List<TriggerSpec>> triggerSnapshots
+    ) {
+        Set<CardInstance> stillOnBoard = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (PlayerInstance player : players) {
+            stillOnBoard.addAll(player.board);
+        }
+
+        List<PendingZoneTransition> transitions = new ArrayList<>();
+        for (PlayerInstance player : apnapPlayers()) {
+            for (CardInstance card : boardBefore.getOrDefault(player, List.of())) {
+                if (!stillOnBoard.contains(card)) {
+                    Zone dest = card.getZone();
+                    if (dest == Zone.DISCARD || dest == Zone.EXILE) {
+                        transitions.add(new PendingZoneTransition(
+                                card,
+                                card.getDefinition(),
+                                card.getOwner(),
+                                Zone.BOARD,
+                                dest,
+                                triggerSnapshots.getOrDefault(card, List.of())
+                        ));
+                    }
+                }
+            }
+        }
+        return transitions;
+    }
+
+    private boolean isCardOnAnyBoard(CardInstance target) {
+        for (PlayerInstance player : players) {
+            for (CardInstance card : player.board) {
+                if (card == target) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+
+    // --- Champions & Zone-Change Triggers ------------------------------------
     /**
      * Call whenever a card moves between zones (e.g. BOARD -> DISCARD during death sweep,
      * HAND -> DISCARD, DECK -> DISCARD, or permanent exile/destroy in AbilityUtils).
      */
     public void notifyZoneChange(CardDefinition def, PlayerInstance cardOwner, Zone origin, Zone destination) {
-        notifyZoneChange(def, cardOwner, origin, destination, null);
+        recordZoneChange(def, cardOwner, origin, destination, null, List.of());
+        flushTriggersIfReady();
     }
 
     public void notifyZoneChange(CardInstance instance, Zone origin, Zone destination) {
         if (instance == null) {
             return;
         }
-        notifyZoneChange(instance.getDefinition(), instance.getOwner(), origin, destination, instance);
+        recordZoneChange(instance.getDefinition(), instance.getOwner(), origin, destination, instance, List.of());
+        flushTriggersIfReady();
     }
 
-    private void notifyZoneChange(
+    private void recordZoneChanges(List<PendingZoneTransition> transitions) {
+        if (transitions == null || transitions.isEmpty()) {
+            return;
+        }
+        for (PendingZoneTransition transition : transitions) {
+            recordZoneChange(
+                    transition.definition(),
+                    transition.owner(),
+                    transition.origin(),
+                    transition.destination(),
+                    transition.instance(),
+                    transition.preRemovalTriggers(),
+                    transitions
+            );
+        }
+    }
+
+    private void recordZoneChange(
             CardDefinition def,
             PlayerInstance cardOwner,
             Zone origin,
             Zone destination,
-            CardInstance movedInstance
+            CardInstance movedInstance,
+            List<TriggerSpec> preRemovalTriggers
+    ) {
+        recordZoneChange(def, cardOwner, origin, destination, movedInstance, preRemovalTriggers, List.of());
+    }
+
+    private void recordZoneChange(
+            CardDefinition def,
+            PlayerInstance cardOwner,
+            Zone origin,
+            Zone destination,
+            CardInstance movedInstance,
+            List<TriggerSpec> preRemovalTriggers,
+            List<PendingZoneTransition> coDeparted
     ) {
         if (def == null || cardOwner == null || origin == destination) {
             return;
         }
 
         // 1. Global (non-boardOnly) champions advance from any zone — even before drawn.
-        if (cardRegistry != null) {
-            for (PlayerInstance viewer : players) {
-                for (CardDefinition entry : cardRegistry.getAll()) {
-                    if (entry instanceof ChampionDefinition champDef
-                            && champDef.getLevelUp() != null
-                            && !champDef.getLevelUp().boardOnly()
-                            && matchesZoneLevelUp(champDef.getLevelUp(), def, cardOwner,
-                            origin, destination, viewer, null, movedInstance)) {
-                        globalChampionProgress
-                                .computeIfAbsent(viewer, k -> new HashMap<>())
-                                .merge(champDef.getId(), 1, Integer::sum);
+        synchronized (registryLock) {
+            if (cardRegistry != null) {
+                for (PlayerInstance viewer : apnapPlayers()) {
+                    for (CardDefinition entry : cardRegistry.getAll()) {
+                        if (entry instanceof ChampionDefinition champDef
+                                && champDef.getLevelUp() != null
+                                && !champDef.getLevelUp().boardOnly()
+                                && matchesZoneLevelUp(champDef.getLevelUp(), def, cardOwner,
+                                origin, destination, viewer, null, movedInstance)) {
+                            globalChampionProgress
+                                    .computeIfAbsent(viewer, k -> new HashMap<>())
+                                    .merge(champDef.getId(), 1, Integer::sum);
+                        }
                     }
                 }
             }
         }
 
         // 2. Board-only champions advance only while alive on BOARD.
-        for (PlayerInstance viewer : players) {
-            for (CardInstance card : viewer.board) {
+        for (PlayerInstance viewer : apnapPlayers()) {
+            for (CardInstance card : List.copyOf(viewer.board)) {
                 if (card instanceof ChampionInstance champ
                         && !champ.isLeveled()
                         && !champ.isDead()
@@ -1737,7 +3269,144 @@ public class MatchManager implements Runnable {
             }
         }
 
-        checkAndApplyLevelUps();
+        // 3a. Self-triggers on a card that left its origin zone (e.g. BOARD -> DISCARD death triggers).
+        // Skip cards currently on BOARD so ETB triggers are only enqueued once in step 3b.
+        if (movedInstance != null && origin != null && !isCardOnAnyBoard(movedInstance)) {
+            List<TriggerSpec> selfTriggers = (preRemovalTriggers != null && !preRemovalTriggers.isEmpty())
+                    ? preRemovalTriggers
+                    : snapshotTriggers(movedInstance);
+            for (TriggerSpec spec : selfTriggers) {
+                if (spec != null
+                        && spec.triggerZones().contains(origin)
+                        && matchesZoneTrigger(spec, def, cardOwner, origin, destination,
+                        cardOwner, movedInstance, movedInstance)) {
+                    triggerQueue.addLast(new QueuedTrigger(spec, movedInstance, cardOwner));
+                }
+            }
+        }
+
+        // 3b. Triggers on living permanents currently on BOARD (APNAP order), including newly entered permanents.
+        for (PlayerInstance viewer : apnapPlayers()) {
+            for (CardInstance card : List.copyOf(viewer.board)) {
+                if (!(card instanceof PermanentInstance perm)
+                        || perm instanceof UpgradeInstance
+                        || perm.getZone() != Zone.BOARD) {
+                    continue;
+                }
+                if (perm instanceof UnitInstance unit && unit.isDead()) {
+                    continue;
+                }
+                for (TriggerSpec spec : snapshotTriggers(perm)) {
+                    if (spec != null
+                            && spec.triggerZones().contains(Zone.BOARD)
+                            && matchesZoneTrigger(spec, def, cardOwner, origin, destination,
+                            viewer, perm, movedInstance)) {
+                        triggerQueue.addLast(new QueuedTrigger(spec, perm, viewer));
+                    }
+                }
+            }
+        }
+
+        // 3c. Co-departed permanents from the same removal batch see each other leave.
+        if (coDeparted != null && !coDeparted.isEmpty()) {
+            for (PendingZoneTransition peer : coDeparted) {
+                if (peer == null || peer.instance() == null || peer.instance() == movedInstance) {
+                    continue;
+                }
+                if (peer.origin() == null || isCardOnAnyBoard(peer.instance())) {
+                    continue;
+                }
+                List<TriggerSpec> peerTriggers = (peer.preRemovalTriggers() != null && !peer.preRemovalTriggers().isEmpty())
+                        ? peer.preRemovalTriggers()
+                        : snapshotTriggers(peer.instance());
+                for (TriggerSpec spec : peerTriggers) {
+                    if (spec != null
+                            && spec.triggerZones().contains(peer.origin())
+                            && matchesZoneTrigger(spec, def, cardOwner, origin, destination,
+                            peer.owner(), peer.instance(), movedInstance)) {
+                        triggerQueue.addLast(new QueuedTrigger(spec, peer.instance(), peer.owner()));
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean matchesZoneTrigger(
+            TriggerSpec spec,
+            CardDefinition movedDef,
+            PlayerInstance movedOwner,
+            Zone origin,
+            Zone destination,
+            PlayerInstance viewer,
+            CardInstance watcher,
+            CardInstance movedInstance
+    ) {
+        if (spec == null || !"CHANGES_ZONE".equals(spec.mode()) || spec.execute() == null) {
+            return false;
+        }
+        if (spec.origin() != null && spec.origin() != origin) {
+            return false;
+        }
+        if (spec.destination() != null && spec.destination() != destination) {
+            return false;
+        }
+        return matchesCardDefinitionFilter(
+                spec.validCard(), movedDef, movedOwner, origin, viewer, watcher, movedInstance);
+    }
+
+    private boolean matchesCardDefinitionFilter(
+            String filter,
+            CardDefinition movedDef,
+            PlayerInstance movedOwner,
+            Zone origin,
+            PlayerInstance viewer,
+            CardInstance watcher,
+            CardInstance movedInstance
+    ) {
+        if (filter == null || filter.isBlank()) {
+            return true;
+        }
+        String trimmed = filter.trim();
+        int dotIndex = trimmed.indexOf('.');
+        String baseType = dotIndex >= 0 ? trimmed.substring(0, dotIndex).trim() : trimmed;
+        List<String> qualifiers = dotIndex >= 0
+                ? Arrays.stream(trimmed.substring(dotIndex + 1).split("\\+"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList()
+                : List.of();
+
+        boolean typeMatches = switch (baseType) {
+            case "UNIT" -> movedDef instanceof UnitDefinition; // includes ChampionDefinition
+            case "CHAMPION" -> movedDef instanceof ChampionDefinition;
+            case "ARTIFACT" -> movedDef instanceof ArtifactDefinition;
+            case "UPGRADE" -> movedDef instanceof UpgradeDefinition;
+            case "EVENT" -> movedDef instanceof EventDefinition;
+            case "RESOURCE" -> origin == Zone.RESOURCE;
+            case "PERMANENT" -> movedDef instanceof UnitDefinition
+                    || movedDef instanceof ArtifactDefinition
+                    || movedDef instanceof UpgradeDefinition
+                    || origin == Zone.RESOURCE;
+            case "CARD" -> true;
+            case "SELF" -> watcher != null && movedInstance == watcher;
+            default -> throw new IllegalArgumentException("Unknown validCard type: " + baseType);
+        };
+        if (!typeMatches) {
+            return false;
+        }
+        if (qualifiers.contains("YOU_CTRL") && movedOwner != viewer) {
+            return false;
+        }
+        if (qualifiers.contains("OPP_CTRL") && movedOwner == viewer) {
+            return false;
+        }
+        if (qualifiers.contains("OTHER") && watcher != null && movedInstance == watcher) {
+            return false;
+        }
+        if (qualifiers.contains("SELF") && (watcher == null || movedInstance != watcher)) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -1745,7 +3414,11 @@ public class MatchManager implements Runnable {
      * (so a global champion played after meeting its threshold flips immediately).
      */
     public void checkAndApplyLevelUps() {
-        if (cardRegistry == null) {
+        CardRegistry registry;
+        synchronized (registryLock) {
+            registry = this.cardRegistry;
+        }
+        if (registry == null) {
             return;
         }
         for (PlayerInstance player : players) {
@@ -1764,7 +3437,10 @@ public class MatchManager implements Runnable {
                         ? champ.getLevelUpProgress()
                         : getGlobalChampionProgress(player, champ.getDefinition().getId());
                 if (champ.canLevelUp(progress)) {
-                    ChampionDefinition leveledForm = (ChampionDefinition) cardRegistry.get(spec.leveledFormId());
+                    ChampionDefinition leveledForm;
+                    synchronized (registryLock) {
+                        leveledForm = (ChampionDefinition) registry.get(spec.leveledFormId());
+                    }
                     String oldName = champ.getDefinition().getName() != null
                             ? champ.getDefinition().getName()
                             : champ.getDefinition().getId();
@@ -1798,57 +3474,6 @@ public class MatchManager implements Runnable {
             return false;
         }
         return matchesCardDefinitionFilter(spec.validCard(), movedDef, movedOwner, origin, viewer, watcher, movedInstance);
-    }
-
-    private boolean matchesCardDefinitionFilter(
-            String filter,
-            CardDefinition movedDef,
-            PlayerInstance movedOwner,
-            Zone origin,
-            PlayerInstance viewer,
-            ChampionInstance watcher,
-            CardInstance movedInstance
-    ) {
-        if (filter == null || filter.isBlank()) {
-            return true;
-        }
-        String trimmed = filter.trim();
-        int dotIndex = trimmed.indexOf('.');
-        String baseType = dotIndex >= 0 ? trimmed.substring(0, dotIndex).trim() : trimmed;
-        List<String> qualifiers = dotIndex >= 0
-                ? Arrays.stream(trimmed.substring(dotIndex + 1).split("\\+"))
-                .map(String::trim)
-                .filter(s -> !s.isBlank())
-                .toList()
-                : List.of();
-
-        boolean typeMatches = switch (baseType) {
-            case "UNIT" -> movedDef instanceof UnitDefinition; // includes ChampionDefinition
-            case "CHAMPION" -> movedDef instanceof ChampionDefinition;
-            case "ARTIFACT" -> movedDef instanceof ArtifactDefinition;
-            case "UPGRADE" -> movedDef instanceof UpgradeDefinition;
-            case "EVENT" -> movedDef instanceof EventDefinition;
-            case "RESOURCE" -> origin == Zone.RESOURCE;
-            case "PERMANENT" -> movedDef instanceof UnitDefinition
-                    || movedDef instanceof ArtifactDefinition
-                    || movedDef instanceof UpgradeDefinition
-                    || origin == Zone.RESOURCE;
-            case "CARD" -> true;
-            default -> throw new IllegalArgumentException("Unknown levelUp validCard type: " + baseType);
-        };
-        if (!typeMatches) {
-            return false;
-        }
-        if (qualifiers.contains("YOU_CTRL") && movedOwner != viewer) {
-            return false;
-        }
-        if (qualifiers.contains("OPP_CTRL") && movedOwner == viewer) {
-            return false;
-        }
-        if (qualifiers.contains("OTHER") && watcher != null && movedInstance == watcher) {
-            return false;
-        }
-        return true;
     }
 
     public List<PlayerInstance> getPlayers() {

@@ -29,6 +29,7 @@ public class CardSpecs {
             int amount,
             Duration duration,
             boolean optional,
+            String tokenId,
             EffectSpec onSuccess,
             EffectSpec subAbility
     ) {}
