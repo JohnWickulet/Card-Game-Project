@@ -1,5 +1,6 @@
 package Model;
 
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -92,4 +93,47 @@ public class CardSpecs {
             int threshold,
             String leveledFormId
     ) {}
+
+    public static final class Keywords {
+        public static final String GUARD         = "GUARD"; // SWU-style Sentinel
+        public static final String SABOTEUR      = "SABOTEUR";
+        public static final String DEATHTOUCH    = "DEATHTOUCH";
+        public static final String DOUBLE_STRIKE = "DOUBLE_STRIKE";
+        public static final String FIRST_STRIKE  = "FIRST_STRIKE";
+        public static final String FLYING        = "FLYING";
+        public static final String HASTE         = "HASTE";
+        public static final String LIFELINK      = "LIFELINK";
+        public static final String REACH         = "REACH";
+        public static final String TRAMPLE       = "TRAMPLE";
+
+        public static final Set<String> ALL = Set.of(
+                GUARD, SABOTEUR, DEATHTOUCH, DOUBLE_STRIKE, FIRST_STRIKE,
+                FLYING, HASTE, LIFELINK, REACH, TRAMPLE
+        );
+
+        private Keywords() {}
+
+        public static String normalize(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return "";
+            }
+            String normalized = raw.trim()
+                    .toUpperCase(Locale.ROOT)
+                    .replace('-', '_')
+                    .replace(' ', '_');
+            return "SENTINEL".equals(normalized) ? GUARD : normalized;
+        }
+
+        public static boolean isValid(String raw) {
+            return ALL.contains(normalize(raw));
+        }
+
+        public static String requireValid(String raw) {
+            String normalized = normalize(raw);
+            if (!ALL.contains(normalized)) {
+                throw new IllegalArgumentException("Unknown keyword: " + raw);
+            }
+            return normalized;
+        }
+    }
 }

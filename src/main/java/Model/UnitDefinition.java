@@ -1,8 +1,13 @@
 package Model;
 
+import Model.CardSpecs.*;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
+
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import Model.CardSpecs.*;
 
 public class UnitDefinition extends CardDefinition{
     private int power;
@@ -10,6 +15,19 @@ public class UnitDefinition extends CardDefinition{
     private Set<String> keywords = Set.of();
     private List<TriggerSpec> triggers = List.of();
     private List<ActivatedAbilitySpec> activatedAbilities = List.of();
+
+    @JsonSetter(value = "keywords", nulls = Nulls.AS_EMPTY, contentNulls = Nulls.FAIL)
+    private void setKeywords(Set<String> rawKeywords) {
+        if (rawKeywords == null || rawKeywords.isEmpty()) {
+            this.keywords = Set.of();
+            return;
+        }
+        Set<String> normalized = new LinkedHashSet<>();
+        for (String raw : rawKeywords) {
+            normalized.add(Keywords.normalize(raw));
+        }
+        this.keywords = Collections.unmodifiableSet(normalized);
+    }
 
     public int getPower(){ return power;}
     public int getHealth(){ return health;}

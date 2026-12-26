@@ -29,13 +29,22 @@ public class AbilityUtils {
             isSuccessful = true;
             switch (effect.api()) {
                 case "DEAL_DAMAGE":
-                    for (Object target : targets)
-                        if (target instanceof PlayerInstance)
-                            ((PlayerInstance) target).hp -= effect.amount();
-                        else if (target instanceof UnitInstance) {
-                            ((UnitInstance) target).health -= effect.amount();
-                            if(((UnitInstance) target).health <= 0) ((UnitInstance) target).discardCard();
+                    UnitInstance sourceUnit = origin instanceof UnitInstance u ? u : null;
+                    boolean isDeathtouch = sourceUnit != null && sourceUnit.hasKeyword(Keywords.DEATHTOUCH);
+                    for (Object target : targets) {
+                        if (target instanceof PlayerInstance player) {
+                            if (effect.amount() > 0) {
+                                player.hp -= effect.amount();
+                                CombatResolver.applyLifelink(sourceUnit, effect.amount());
+                            }
+                        } else if (target instanceof UnitInstance unit) {
+                            int dealt = unit.takeDamage(effect.amount(), isDeathtouch);
+                            CombatResolver.applyLifelink(sourceUnit, dealt);
+                            if (unit.isDead()) {
+                                unit.discardCard();
+                            }
                         }
+                    }
                     break;
 
                 case "HEAL":
@@ -56,9 +65,19 @@ public class AbilityUtils {
                         ((PlayerInstance) target).millCards(effect.amount());
                     break;
 
-                case "BUFF": // creates a modifier class handled by the match; can only be applied to units
-                    for (Object target : targets)
-                        match.addModifier(effect.duration(), new Modifier(("HEALTH".equals(effect.stat())) ? effect.amount() : 0, ("POWER".equals(effect.stat())) ? effect.amount() : 0, (UnitInstance) target));
+                case "BUFF":
+                    for (Object target : targets) {
+                        UnitInstance unit = (UnitInstance) target;
+                        if ("HEALTH".equals(effect.stat())) {
+                            match.addModifier(effect.duration(), new Modifier(effect.amount(), 0, unit));
+                        } else if ("POWER".equals(effect.stat())) {
+                            match.addModifier(effect.duration(), new Modifier(0, effect.amount(), unit));
+                        } else if (Keywords.isValid(effect.stat())) {
+                            match.addModifier(effect.duration(), new Modifier(effect.stat(), unit));
+                        } else {
+                            throw new IllegalArgumentException("Unknown BUFF stat/keyword: " + effect.stat());
+                        }
+                    }
                     break;
 
                 case "DEBUFF": // creates a modifier class handled by the match; can only be applied to units

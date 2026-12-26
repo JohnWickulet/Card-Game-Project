@@ -32,12 +32,29 @@ public class CardRegistry {
         validateReferences();
     }
 
-    private void validateReferences(){
-        for(CardDefinition def : cards.values()){
-            if(def instanceof ChampionDefinition champion && champion.getLevelUp() != null){
+    private void validateReferences() {
+        for (CardDefinition def : cards.values()) {
+            if (def instanceof UnitDefinition unit) {
+                for (String keyword : unit.getKeywords()) {
+                    if (!CardSpecs.Keywords.isValid(keyword)) {
+                        throw new IllegalStateException(
+                                "Unit " + unit.getId() + " has unknown keyword: '" + keyword + "'");
+                    }
+                }
+            }
+            if (def instanceof ChampionDefinition champion && champion.getLevelUp() != null) {
                 String leveledId = champion.getLevelUp().leveledFormId();
-                if(!cards.containsKey(leveledId)){
-                    throw new IllegalStateException("Champion " + champion.getId() + " references missing leveled up id: " + leveledId);
+                if (!cards.containsKey(leveledId)) {
+                    throw new IllegalStateException(
+                            "Champion " + champion.getId() + " references missing leveled up id: " + leveledId);
+                }
+            }
+            if (def instanceof UpgradeDefinition upgrade) {
+                for (String keyword : upgrade.getGrantedKeywords()) {
+                    if (!CardSpecs.Keywords.isValid(keyword)) {
+                        throw new IllegalStateException(
+                                "Upgrade " + upgrade.getId() + " has unknown keyword: '" + keyword + "'");
+                    }
                 }
             }
         }

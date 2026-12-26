@@ -1,0 +1,20 @@
+{
+  "id": "golden_shield",
+  "name": "Golden Shield",
+  "cardType": "UPGRADE",
+  "cost": 4,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/golden_shield.png",
+  "text": "Attach to a friendly unit. Attached unit gets +4 Health and Guard.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "modifiers": [
+    {
+      "stat": "HEALTH",
+      "value": 4,
+      "duration": "WHILE_ATTACHED"
+    }
+  ],
+  "grantedTriggers": [],
+  "grantedKeywords": ["GUARD"]
+}

@@ -3,7 +3,7 @@ package Model;
 import Model.CardSpecs.Zone;
 
 public abstract class CardInstance {
-    private CardDefinition definition;
+    protected CardDefinition definition;
     private Zone zone;
     protected PlayerInstance owner;
 
