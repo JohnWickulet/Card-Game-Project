@@ -91,7 +91,8 @@ public class CardSpecs {
             Zone destination,
             String validCard,
             int threshold,
-            String leveledFormId
+            String leveledFormId,
+            boolean boardOnly
     ) {}
 
     public static final class Keywords {

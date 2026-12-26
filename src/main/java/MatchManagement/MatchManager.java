@@ -87,6 +87,9 @@ public class MatchManager implements Runnable {
     private final Map<String, LobbySlot> lobbySlots = new LinkedHashMap<>();
     private final EnumMap<Duration, List<Modifier>> modifiers = new EnumMap<>(Duration.class);
 
+    // Global (non-boardOnly) champion progress: player -> base champion id -> count
+    private final Map<PlayerInstance, Map<String, Integer>> globalChampionProgress = new IdentityHashMap<>();
+
     private final Object modifiersLock = new Object();
     private final Object targetLock = new Object();
     private final Object registryLock = new Object();
@@ -314,6 +317,7 @@ public class MatchManager implements Runnable {
         clearModifiers();
         state = LOBBY;
         resetTurnState();
+        globalChampionProgress.clear();
     }
 
     private void handleEvent(MatchEvent event) {
@@ -568,6 +572,7 @@ public class MatchManager implements Runnable {
         state = LOBBY;
         broadcastLobbyStatus();
         resetTurnState();
+        globalChampionProgress.clear();
     }
 
     // --- State 3+: START / gameplay hooks ------------------------------------
@@ -1661,6 +1666,189 @@ public class MatchManager implements Runnable {
                 list.clear();
             }
         }
+    }
+
+    // --- Champions -----------------------------------------------------------
+
+    public int getGlobalChampionProgress(PlayerInstance player, String championId) {
+        if (player == null || championId == null) {
+            return 0;
+        }
+        return globalChampionProgress
+                .getOrDefault(player, Map.of())
+                .getOrDefault(championId, 0);
+    }
+
+    /**
+     * Call whenever a card moves between zones (e.g. BOARD -> DISCARD during death sweep,
+     * HAND -> DISCARD, DECK -> DISCARD, or permanent exile/destroy in AbilityUtils).
+     */
+    public void notifyZoneChange(CardDefinition def, PlayerInstance cardOwner, Zone origin, Zone destination) {
+        notifyZoneChange(def, cardOwner, origin, destination, null);
+    }
+
+    public void notifyZoneChange(CardInstance instance, Zone origin, Zone destination) {
+        if (instance == null) {
+            return;
+        }
+        notifyZoneChange(instance.getDefinition(), instance.getOwner(), origin, destination, instance);
+    }
+
+    private void notifyZoneChange(
+            CardDefinition def,
+            PlayerInstance cardOwner,
+            Zone origin,
+            Zone destination,
+            CardInstance movedInstance
+    ) {
+        if (def == null || cardOwner == null || origin == destination) {
+            return;
+        }
+
+        // 1. Global (non-boardOnly) champions advance from any zone — even before drawn.
+        if (cardRegistry != null) {
+            for (PlayerInstance viewer : players) {
+                for (CardDefinition entry : cardRegistry.getAll()) {
+                    if (entry instanceof ChampionDefinition champDef
+                            && champDef.getLevelUp() != null
+                            && !champDef.getLevelUp().boardOnly()
+                            && matchesZoneLevelUp(champDef.getLevelUp(), def, cardOwner,
+                            origin, destination, viewer, null, movedInstance)) {
+                        globalChampionProgress
+                                .computeIfAbsent(viewer, k -> new HashMap<>())
+                                .merge(champDef.getId(), 1, Integer::sum);
+                    }
+                }
+            }
+        }
+
+        // 2. Board-only champions advance only while alive on BOARD.
+        for (PlayerInstance viewer : players) {
+            for (CardInstance card : viewer.board) {
+                if (card instanceof ChampionInstance champ
+                        && !champ.isLeveled()
+                        && !champ.isDead()
+                        && champ.getZone() == Zone.BOARD
+                        && champ.isBoardOnlyLevelUp()
+                        && matchesZoneLevelUp(champ.getLevelUpSpec(), def, cardOwner,
+                        origin, destination, viewer, champ, movedInstance)) {
+                    champ.addLevelUpProgress(1);
+                }
+            }
+        }
+
+        checkAndApplyLevelUps();
+    }
+
+    /**
+     * Call after notifyZoneChange(...) and whenever a ChampionInstance enters BOARD
+     * (so a global champion played after meeting its threshold flips immediately).
+     */
+    public void checkAndApplyLevelUps() {
+        if (cardRegistry == null) {
+            return;
+        }
+        for (PlayerInstance player : players) {
+            for (CardInstance card : player.board) {
+                if (!(card instanceof ChampionInstance champ)
+                        || champ.isLeveled()
+                        || champ.isDead()
+                        || champ.getZone() != Zone.BOARD) {
+                    continue;
+                }
+                LevelUpSpec spec = champ.getLevelUpSpec();
+                if (spec == null) {
+                    continue;
+                }
+                int progress = spec.boardOnly()
+                        ? champ.getLevelUpProgress()
+                        : getGlobalChampionProgress(player, champ.getDefinition().getId());
+                if (champ.canLevelUp(progress)) {
+                    ChampionDefinition leveledForm = (ChampionDefinition) cardRegistry.get(spec.leveledFormId());
+                    String oldName = champ.getDefinition().getName() != null
+                            ? champ.getDefinition().getName()
+                            : champ.getDefinition().getId();
+                    if (champ.levelUp(leveledForm)) {
+                        String newName = leveledForm.getName() != null ? leveledForm.getName() : leveledForm.getId();
+                        transport.sendToAll("LEVEL UP: " + player.username + "'s "
+                                + oldName + " leveled up into " + newName + "!");
+                    }
+                }
+            }
+        }
+    }
+
+    private boolean matchesZoneLevelUp(
+            LevelUpSpec spec,
+            CardDefinition movedDef,
+            PlayerInstance movedOwner,
+            Zone origin,
+            Zone destination,
+            PlayerInstance viewer,
+            ChampionInstance watcher,
+            CardInstance movedInstance
+    ) {
+        if (spec == null || !"CHANGES_ZONE".equals(spec.mode())) {
+            return false;
+        }
+        if (spec.origin() != null && spec.origin() != origin) {
+            return false;
+        }
+        if (spec.destination() != null && spec.destination() != destination) {
+            return false;
+        }
+        return matchesCardDefinitionFilter(spec.validCard(), movedDef, movedOwner, origin, viewer, watcher, movedInstance);
+    }
+
+    private boolean matchesCardDefinitionFilter(
+            String filter,
+            CardDefinition movedDef,
+            PlayerInstance movedOwner,
+            Zone origin,
+            PlayerInstance viewer,
+            ChampionInstance watcher,
+            CardInstance movedInstance
+    ) {
+        if (filter == null || filter.isBlank()) {
+            return true;
+        }
+        String trimmed = filter.trim();
+        int dotIndex = trimmed.indexOf('.');
+        String baseType = dotIndex >= 0 ? trimmed.substring(0, dotIndex).trim() : trimmed;
+        List<String> qualifiers = dotIndex >= 0
+                ? Arrays.stream(trimmed.substring(dotIndex + 1).split("\\+"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList()
+                : List.of();
+
+        boolean typeMatches = switch (baseType) {
+            case "UNIT" -> movedDef instanceof UnitDefinition; // includes ChampionDefinition
+            case "CHAMPION" -> movedDef instanceof ChampionDefinition;
+            case "ARTIFACT" -> movedDef instanceof ArtifactDefinition;
+            case "UPGRADE" -> movedDef instanceof UpgradeDefinition;
+            case "EVENT" -> movedDef instanceof EventDefinition;
+            case "RESOURCE" -> origin == Zone.RESOURCE;
+            case "PERMANENT" -> movedDef instanceof UnitDefinition
+                    || movedDef instanceof ArtifactDefinition
+                    || movedDef instanceof UpgradeDefinition
+                    || origin == Zone.RESOURCE;
+            case "CARD" -> true;
+            default -> throw new IllegalArgumentException("Unknown levelUp validCard type: " + baseType);
+        };
+        if (!typeMatches) {
+            return false;
+        }
+        if (qualifiers.contains("YOU_CTRL") && movedOwner != viewer) {
+            return false;
+        }
+        if (qualifiers.contains("OPP_CTRL") && movedOwner == viewer) {
+            return false;
+        }
+        if (qualifiers.contains("OTHER") && watcher != null && movedInstance == watcher) {
+            return false;
+        }
+        return true;
     }
 
     public List<PlayerInstance> getPlayers() {

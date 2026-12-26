@@ -43,10 +43,23 @@ public class CardRegistry {
                 }
             }
             if (def instanceof ChampionDefinition champion && champion.getLevelUp() != null) {
-                String leveledId = champion.getLevelUp().leveledFormId();
-                if (!cards.containsKey(leveledId)) {
+                CardSpecs.LevelUpSpec levelUp = champion.getLevelUp();
+                if (levelUp.threshold() <= 0) {
+                    throw new IllegalStateException(
+                            "Champion " + champion.getId() + " must have a positive levelUp threshold: " + levelUp.threshold());
+                }
+                if (levelUp.mode() == null || levelUp.mode().isBlank()) {
+                    throw new IllegalStateException(
+                            "Champion " + champion.getId() + " has missing levelUp mode");
+                }
+                String leveledId = levelUp.leveledFormId();
+                if (leveledId == null || !cards.containsKey(leveledId)) {
                     throw new IllegalStateException(
                             "Champion " + champion.getId() + " references missing leveled up id: " + leveledId);
+                }
+                if (!(cards.get(leveledId) instanceof ChampionDefinition)) {
+                    throw new IllegalStateException(
+                            "Champion " + champion.getId() + " leveledFormId '" + leveledId + "' is not a ChampionDefinition");
                 }
             }
             if (def instanceof UpgradeDefinition upgrade) {

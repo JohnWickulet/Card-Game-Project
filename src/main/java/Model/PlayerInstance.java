@@ -25,7 +25,7 @@ public class PlayerInstance {
     {
         this.deck = deck;
         this.username = username;
-        this.hp = 30;
+        this.hp = 40;
         this.totalResources = 0;
         this.curResources = 0;
         this.hand = new ArrayList<>();
