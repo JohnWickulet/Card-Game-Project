@@ -4,6 +4,8 @@ import Model.*;
 import client.api.BoardCardView;
 import client.api.MatchView;
 import client.api.PlayerBoardView;
+import common.MatchProtocol.MatchPromptSnapshot;
+import common.MatchProtocol.PromptOption;
 
 import javax.imageio.ImageIO;
 import javax.swing.*;
@@ -52,6 +54,9 @@ public class TabletopPanel extends JPanel {
 
     public interface MatchActionListener {
         void onPlayCard(int handIndex, CardDefinition card, TargetSelection target);
+        default void onAttack(int attackerInstanceId, TargetSelection target) {}
+        default void onUseAbility(int sourceInstanceId) {}
+        default void onPromptReply(String rawCommand) {}
         void onPass();
         void onTakeInitiative();
         void onSendChat(String message);
@@ -91,19 +96,48 @@ public class TabletopPanel extends JPanel {
             boolean isUnit
     ) {}
 
+    private enum PendingTargetMode { PLAY_CARD, ATTACK, SERVER_PROMPT }
+
     private static final class PendingTargetPlay {
+        final PendingTargetMode mode;
         final int handIndex;
+        final int attackerInstanceId;
         final CardDefinition card;
         final BufferedImage snapshot;
         final String targetFilter;
+        final MatchPromptSnapshot serverPrompt;
         TargetSelection selectedTarget;
+        PromptOption selectedServerOption;
         JComponent selectedComponent;
 
         PendingTargetPlay(int handIndex, CardDefinition card, BufferedImage snapshot, String targetFilter) {
+            this.mode = PendingTargetMode.PLAY_CARD;
             this.handIndex = handIndex;
+            this.attackerInstanceId = -1;
             this.card = card;
             this.snapshot = snapshot;
             this.targetFilter = targetFilter;
+            this.serverPrompt = null;
+        }
+
+        PendingTargetPlay(int attackerInstanceId, CardDefinition attackerCard) {
+            this.mode = PendingTargetMode.ATTACK;
+            this.handIndex = -1;
+            this.attackerInstanceId = attackerInstanceId;
+            this.card = attackerCard;
+            this.snapshot = null;
+            this.targetFilter = "UNIT_OR_PLAYER.OPP_CTRL";
+            this.serverPrompt = null;
+        }
+
+        PendingTargetPlay(MatchPromptSnapshot serverPrompt) {
+            this.mode = PendingTargetMode.SERVER_PROMPT;
+            this.handIndex = -1;
+            this.attackerInstanceId = -1;
+            this.card = null;
+            this.snapshot = null;
+            this.targetFilter = null;
+            this.serverPrompt = serverPrompt;
         }
     }
 
@@ -113,9 +147,13 @@ public class TabletopPanel extends JPanel {
     // Tracked clickable board targets + active drag/target-confirmation state
     private final List<TrackedTile> trackedTiles = new ArrayList<>();
     private final Map<String, JComponent> playerTargetComponents = new HashMap<>();
-    private final Set<Integer> seenBoardInstanceIds = new HashSet<>();
+    private final Map<Integer, String> seenBoardCards = new HashMap<>();
     private boolean boardInitialized = false;
     private PendingTargetPlay pendingTargetPlay = null;
+    private JPanel serverPromptContainer;
+    private MatchResultOverlay matchResultOverlay;
+    private boolean matchEndOverlayShown = false;
+    private JButton cancelTargetBtn;
 
     // Layered Board Area
     private JLayeredPane boardLayeredPane;
@@ -251,12 +289,29 @@ public class TabletopPanel extends JPanel {
         targetConfirmBar = buildTargetConfirmBar();
         targetConfirmBar.setVisible(false);
 
+        // Centered floating container for Mulligan / Resource Picker / Choice / Unit Action prompts
+        serverPromptContainer = new JPanel(new GridBagLayout());
+        serverPromptContainer.setOpaque(false);
+        serverPromptContainer.setVisible(false);
+
+        // Full-board animated Victory / Defeat / Draw banner overlay
+        matchResultOverlay = new MatchResultOverlay(
+                () -> {
+                    handTray.stopAnimation();
+                    if (listener != null) listener.onLeaveMatch();
+                },
+                () -> matchResultOverlay.setVisible(false)
+        );
+        matchResultOverlay.setVisible(false);
+
         // Dragged card + drop zone + curved targeting arrow + toast on DRAG_LAYER (mouse-transparent!)
         dragAndTargetOverlay = new DragAndTargetOverlay();
 
         boardLayeredPane.add(playmatPanel, JLayeredPane.DEFAULT_LAYER);
         boardLayeredPane.add(handTray, JLayeredPane.PALETTE_LAYER);
         boardLayeredPane.add(targetConfirmBar, JLayeredPane.MODAL_LAYER);
+        boardLayeredPane.add(serverPromptContainer, JLayeredPane.POPUP_LAYER);
+        boardLayeredPane.add(matchResultOverlay, Integer.valueOf(JLayeredPane.POPUP_LAYER + 10));
         boardLayeredPane.add(dragAndTargetOverlay, JLayeredPane.DRAG_LAYER);
 
         boardLayeredPane.addComponentListener(new ComponentAdapter() {
@@ -288,6 +343,10 @@ public class TabletopPanel extends JPanel {
         int barY = h - SELF_HUD_H + Math.max(4, (SELF_HUD_H - barH) / 2);
         targetConfirmBar.setBounds(barX, barY, barW, barH);
 
+        // Prompt container sits over the playmat area above the bottom hand strip so hand stays visible for Mulligan!
+        serverPromptContainer.setBounds(0, 0, w, Math.max(220, h - SELF_HUD_H + 8));
+
+        matchResultOverlay.setBounds(0, 0, w, h);
         dragAndTargetOverlay.setBounds(0, 0, w, h);
     }
 
@@ -470,6 +529,11 @@ public class TabletopPanel extends JPanel {
 
         passButton = createCommanderButton("Pass Turn", true);
         passButton.addActionListener(e -> {
+            if (currentView != null && currentView.isMatchOver()) {
+                handTray.stopAnimation();
+                if (listener != null) listener.onLeaveMatch();
+                return;
+            }
             if (listener != null) listener.onPass();
         });
 
@@ -491,7 +555,7 @@ public class TabletopPanel extends JPanel {
         ));
         zonesRow.setPreferredSize(new Dimension(0, 88));
 
-        deckZoneTile    = new ZoneTile("DECK", ZoneTile.Kind.DECK, false, null);
+        deckZoneTile    = new ZoneTile("DECK", ZoneTile.Kind.DECK, true, this::openDeckInfoPopup);
         discardZoneTile = new ZoneTile("DISCARD", ZoneTile.Kind.DISCARD, true,
                 () -> openPilePopup("DISCARD PILE", currentView != null ? currentView.self().discardCards() : List.of()));
         exileZoneTile   = new ZoneTile("EXILE", ZoneTile.Kind.EXILE, true,
@@ -568,9 +632,19 @@ public class TabletopPanel extends JPanel {
 
         // 1. Right Sidebar Phase Banner
         roundBadgeLabel.setText("ROUND " + view.roundNumber());
-        moveHintLabel.setText(view.isMyTurn() ? "YOUR MOVE" : view.actingPlayer().toUpperCase() + "'S MOVE");
-        moveHintLabel.setForeground(view.isMyTurn() ? TEXT_GOLD_SOFT : TEXT_MUTED);
-        phaseTitleLabel.setText(formatPhaseTitle(view.phase()));
+        if (view.isMatchOver()) {
+            String outcome = view.isDraw() ? "DRAW" : (view.isVictory() ? "VICTORY" : "DEFEAT");
+            moveHintLabel.setText(outcome);
+            moveHintLabel.setForeground(view.isDraw() ? TEXT_MUTED : (view.isVictory() ? BADGE_AMBER : new Color(248, 113, 113)));
+            phaseTitleLabel.setText("MATCH OVER");
+        } else {
+            String acting = view.actingPlayer() != null && !view.actingPlayer().isBlank()
+                    ? view.actingPlayer().toUpperCase() + "'S MOVE"
+                    : "WAITING";
+            moveHintLabel.setText(view.isMyTurn() ? "YOUR MOVE" : acting);
+            moveHintLabel.setForeground(view.isMyTurn() ? TEXT_GOLD_SOFT : TEXT_MUTED);
+            phaseTitleLabel.setText(formatPhaseTitle(view.phase()));
+        }
 
         // 2. Top Opponents Grid (1 full-width in 1v1, side-by-side in 3–4P!)
         List<PlayerBoardView> opponents = view.opponents();
@@ -589,12 +663,19 @@ public class TabletopPanel extends JPanel {
         rebuildGameLog(view);
 
         // 6. Action Buttons
-        passButton.setEnabled(view.isMyTurn());
-        passButton.setText(view.isMyTurn() ? "Pass Turn" : "Waiting for " + view.actingPlayer() + "...");
+        if (view.isMatchOver()) {
+            passButton.setEnabled(true);
+            passButton.setText("Return to Menu");
+            initiativeButton.setEnabled(false);
+            initiativeButton.setText("Match Finished");
+        } else {
+            passButton.setEnabled(view.isMyTurn());
+            passButton.setText(view.isMyTurn() ? "Pass Turn" : "Waiting for " + view.actingPlayer() + "...");
 
-        boolean initAvailable = view.isMyTurn() && !hasInit;
-        initiativeButton.setEnabled(initAvailable);
-        initiativeButton.setText(hasInit ? "★  Initiative Held" : "★  Take Initiative");
+            boolean initAvailable = view.isMyTurn() && !hasInit;
+            initiativeButton.setEnabled(initAvailable);
+            initiativeButton.setText(hasInit ? "★  Initiative Held" : "★  Take Initiative");
+        }
 
         // 7. Bottom-Right 4 Zone Tiles
         deckZoneTile.setZoneState(me.deckCount(), null);
@@ -611,22 +692,34 @@ public class TabletopPanel extends JPanel {
         revalidate();
         repaint();
 
-        // 9. Trigger entrance animation & unclipped landing shockwave for newly entered permanents!
-        Set<Integer> currentIds = new HashSet<>();
+        // 9. Trigger entrance animation for newly entered permanents & rise-and-flip animation for Champion level-ups!
+        Map<Integer, String> currentCards = new HashMap<>();
         List<TrackedTile> newlyEntered = new ArrayList<>();
+        List<LevelUpDetection> leveledUp = new ArrayList<>();
+
         for (TrackedTile tracked : trackedTiles) {
-            int id = tracked.tile().getBoardCard().instanceId();
-            currentIds.add(id);
-            if (boardInitialized && !seenBoardInstanceIds.contains(id)) {
-                tracked.tile().playEntranceAnimation();
-                newlyEntered.add(tracked);
+            BoardCardView bc = tracked.tile().getBoardCard();
+            int id = bc.instanceId();
+            String curCardId = bc.card().getId();
+            currentCards.put(id, curCardId);
+
+            if (boardInitialized) {
+                String prevCardId = seenBoardCards.get(id);
+                if (prevCardId == null) {
+                    tracked.tile().playEntranceAnimation();
+                    newlyEntered.add(tracked);
+                } else if (!prevCardId.equals(curCardId)) {
+                    CardDefinition oldDef = null;
+                    try { oldDef = registry.get(prevCardId); } catch (Exception ignored) {}
+                    leveledUp.add(new LevelUpDetection(tracked, oldDef, bc));
+                }
             }
         }
-        seenBoardInstanceIds.clear();
-        seenBoardInstanceIds.addAll(currentIds);
+        seenBoardCards.clear();
+        seenBoardCards.putAll(currentCards);
         boardInitialized = true;
 
-        if (!newlyEntered.isEmpty()) {
+        if (!newlyEntered.isEmpty() || !leveledUp.isEmpty()) {
             SwingUtilities.invokeLater(() -> {
                 for (TrackedTile tracked : newlyEntered) {
                     BoardCardTilePanel tile = tracked.tile();
@@ -637,7 +730,27 @@ public class TabletopPanel extends JPanel {
                         dragAndTargetOverlay.spawnShockwave(center, tile.getWidth(), tile.getHeight(), burstColor);
                     }
                 }
+                for (LevelUpDetection lvl : leveledUp) {
+                    BoardCardTilePanel tile = lvl.tracked().tile();
+                    if (tile.isShowing() && lvl.oldDef() != null) {
+                        Point center = SwingUtilities.convertPoint(
+                                tile, tile.getWidth() / 2, tile.getHeight() / 2, dragAndTargetOverlay);
+                        dragAndTargetOverlay.spawnLevelUpFlip(
+                                center, tile.getWidth(), tile.getHeight(),
+                                lvl.oldDef(), lvl.newBoardCard(), !lvl.tracked().friendly()
+                        );
+                    }
+                }
             });
+        }
+
+        // 10. Show animated Victory / Defeat / Draw screen once when match enters END
+        if (view.isMatchOver() && !matchEndOverlayShown) {
+            matchEndOverlayShown = true;
+            hideServerPromptOverlay();
+            handTray.setInteractionLocked(true);
+            matchResultOverlay.showResult(view);
+            layoutBoardLayers();
         }
     }
 
@@ -776,6 +889,339 @@ public class TabletopPanel extends JPanel {
         return row;
     }
 
+    private record LevelUpDetection(TrackedTile tracked, CardDefinition oldDef, BoardCardView newBoardCard) {}
+
+    /**
+     * Legends of Runeterra-style Deck Inspector popover showing:
+     * - Deck Aspects (with custom aspect icons)
+     * - Deck Champions (portrait art + circular level-up progress badge & counter; click to inspect)
+     * - Remaining cards in deck
+     */
+    private void openDeckInfoPopup() {
+        if (currentView == null || currentView.self() == null) return;
+        PlayerBoardView me = currentView.self();
+
+        Window owner = SwingUtilities.getWindowAncestor(this);
+        JDialog dialog = new JDialog(owner, "Deck Overview", Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setUndecorated(true);
+        dialog.setBackground(new Color(0, 0, 0, 0));
+
+        JPanel frame = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int w = getWidth();
+                int h = getHeight();
+                RoundRectangle2D outer = new RoundRectangle2D.Float(2, 2, w - 4f, h - 4f, 14, 14);
+
+                // Warm dark obsidian-espresso background matching LoR deck popover
+                g2.setPaint(new GradientPaint(0, 0, new Color(28, 22, 21, 250), 0, h, new Color(18, 15, 17, 252)));
+                g2.fill(outer);
+
+                // Double bronze-gold ornate frame
+                g2.setColor(new Color(142, 114, 80));
+                g2.setStroke(new BasicStroke(2.0f));
+                g2.draw(outer);
+                g2.setColor(new Color(110, 88, 62, 145));
+                g2.setStroke(new BasicStroke(1.0f));
+                g2.draw(new RoundRectangle2D.Float(8, 8, w - 16f, h - 16f, 10, 10));
+                g2.dispose();
+            }
+        };
+        frame.setOpaque(false);
+        frame.setLayout(new BoxLayout(frame, BoxLayout.Y_AXIS));
+        frame.setBorder(new EmptyBorder(20, 26, 18, 26));
+
+        // 1. ASPECTS section
+        frame.add(createOrnateSectionDivider("ASPECTS"));
+        frame.add(Box.createVerticalStrut(10));
+
+        JPanel aspectsRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 24, 4));
+        aspectsRow.setOpaque(false);
+        aspectsRow.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        if (me.deckAspects().isEmpty()) {
+            JLabel none = new JLabel("No aspects");
+            none.setFont(new Font("SansSerif", Font.ITALIC, 12));
+            none.setForeground(TEXT_MUTED);
+            aspectsRow.add(none);
+        } else {
+            for (CardSpecs.Aspect aspect : me.deckAspects()) {
+                aspectsRow.add(createAspectMedallionCell(aspect));
+            }
+        }
+        frame.add(aspectsRow);
+        frame.add(Box.createVerticalStrut(14));
+
+        // 2. CHAMPIONS section
+        frame.add(createOrnateSectionDivider("CHAMPIONS"));
+        frame.add(Box.createVerticalStrut(12));
+
+        JPanel champsRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 16, 4));
+        champsRow.setOpaque(false);
+        champsRow.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        if (me.champions().isEmpty()) {
+            JLabel none = new JLabel("No champions in this deck");
+            none.setFont(new Font("SansSerif", Font.ITALIC, 12));
+            none.setForeground(TEXT_MUTED);
+            champsRow.add(none);
+        } else {
+            for (PlayerBoardView.ChampionProgressView cp : me.champions()) {
+                CardDefinition def = null;
+                try {
+                    def = registry.get(cp.activeCardId() != null ? cp.activeCardId() : cp.baseCardId());
+                } catch (Exception ignored) {}
+                if (def != null) {
+                    final CardDefinition inspectCard = def;
+                    champsRow.add(createChampionProgressTile(cp, inspectCard, () -> {
+                        dialog.dispose();
+                        CardPreviewOverlay.show(TabletopPanel.this, inspectCard, registry);
+                    }));
+                }
+            }
+        }
+        frame.add(champsRow);
+        frame.add(Box.createVerticalStrut(16));
+
+        // 3. CARDS REMAINING footer (matching "CARTES RESTANTES 29")
+        JPanel remainingRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
+        remainingRow.setOpaque(false);
+        remainingRow.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        JLabel remLabel = new JLabel("CARDS REMAINING");
+        remLabel.setFont(new Font("Serif", Font.BOLD, 13));
+        remLabel.setForeground(TEXT_GOLD_SOFT);
+
+        JLabel remCount = new JLabel(String.valueOf(me.deckCount()));
+        remCount.setFont(new Font("SansSerif", Font.BOLD, 24));
+        remCount.setForeground(TEXT_CREAM);
+
+        remainingRow.add(remLabel);
+        remainingRow.add(remCount);
+        frame.add(remainingRow);
+        frame.add(Box.createVerticalStrut(12));
+
+        JButton closeBtn = createCommanderButton("Close (ESC)", false);
+        closeBtn.setPreferredSize(new Dimension(124, 30));
+        closeBtn.setMaximumSize(new Dimension(124, 30));
+        closeBtn.setAlignmentX(Component.CENTER_ALIGNMENT);
+        closeBtn.addActionListener(e -> dialog.dispose());
+        frame.add(closeBtn);
+
+        dialog.getRootPane().registerKeyboardAction(
+                e -> dialog.dispose(),
+                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
+                JComponent.WHEN_IN_FOCUSED_WINDOW
+        );
+
+        dialog.setContentPane(frame);
+        dialog.pack();
+        int minW = Math.max(330, dialog.getWidth());
+        dialog.setSize(minW, dialog.getHeight());
+        // Position neatly above the bottom-right DECK tile!
+        if (deckZoneTile.isShowing()) {
+            Point tileLoc = deckZoneTile.getLocationOnScreen();
+            int px = Math.max(20, tileLoc.x + deckZoneTile.getWidth() / 2 - dialog.getWidth() / 2);
+            int py = Math.max(20, tileLoc.y - dialog.getHeight() - 10);
+            Rectangle screen = getGraphicsConfiguration().getBounds();
+            px = Math.min(px, screen.x + screen.width - dialog.getWidth() - 16);
+            dialog.setLocation(px, py);
+        } else {
+            dialog.setLocationRelativeTo(owner);
+        }
+        dialog.setVisible(true);
+    }
+
+    private static JPanel createOrnateSectionDivider(String heading) {
+        JPanel p = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                int w = getWidth();
+                int h = getHeight();
+                Font font = new Font("Serif", Font.BOLD, 12);
+                g2.setFont(font);
+                FontMetrics fm = g2.getFontMetrics();
+                int tw = fm.stringWidth(heading);
+                int tx = (w - tw) / 2;
+                int cy = h / 2;
+                int gap = 10;
+
+                g2.setColor(new Color(142, 114, 80, 175));
+                g2.setStroke(new BasicStroke(1.2f));
+                if (tx - gap > 4) g2.drawLine(4, cy, tx - gap, cy);
+                if (tx + tw + gap < w - 4) g2.drawLine(tx + tw + gap, cy, w - 4, cy);
+
+                g2.setColor(TEXT_GOLD_SOFT);
+                g2.drawString(heading, tx, cy + fm.getAscent() / 2 - 1);
+                g2.dispose();
+            }
+        };
+        p.setOpaque(false);
+        p.setPreferredSize(new Dimension(280, 20));
+        p.setMaximumSize(new Dimension(420, 20));
+        p.setAlignmentX(Component.CENTER_ALIGNMENT);
+        return p;
+    }
+
+    private static JPanel createAspectMedallionCell(CardSpecs.Aspect aspect) {
+        JPanel col = new JPanel();
+        col.setLayout(new BoxLayout(col, BoxLayout.Y_AXIS));
+        col.setOpaque(false);
+
+        JPanel badge = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                int s = Math.min(getWidth(), getHeight()) - 4;
+                int x = (getWidth() - s) / 2;
+                int y = (getHeight() - s) / 2;
+
+                g2.setColor(new Color(22, 19, 22));
+                g2.fillOval(x, y, s, s);
+                int iconS = s - 10;
+                if (!UiTheme.drawAspectIcon(g2, aspect, x + 5, y + 5, iconS, true)) {
+                    Color ac = UiTheme.colorForAspect(aspect);
+                    g2.setColor(ac != null ? ac : TEXT_GOLD_SOFT);
+                    g2.fillOval(x + 8, y + 8, s - 16, s - 16);
+                }
+                g2.setColor(new Color(142, 114, 80));
+                g2.setStroke(new BasicStroke(1.6f));
+                g2.drawOval(x, y, s, s);
+                g2.dispose();
+            }
+        };
+        badge.setOpaque(false);
+        badge.setPreferredSize(new Dimension(54, 54));
+        badge.setMaximumSize(new Dimension(54, 54));
+        badge.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        String niceName = aspect.name().charAt(0) + aspect.name().substring(1).toLowerCase();
+        JLabel lbl = new JLabel(niceName);
+        lbl.setFont(new Font("SansSerif", Font.BOLD, 12));
+        lbl.setForeground(TEXT_CREAM);
+        lbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        col.add(badge);
+        col.add(Box.createVerticalStrut(5));
+        col.add(lbl);
+        return col;
+    }
+
+    private static JPanel createChampionProgressTile(
+            PlayerBoardView.ChampionProgressView cp,
+            CardDefinition def,
+            Runnable onInspect
+    ) {
+        JPanel col = new JPanel();
+        col.setLayout(new BoxLayout(col, BoxLayout.Y_AXIS));
+        col.setOpaque(false);
+        col.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        col.setToolTipText("Click to preview " + def.getName() + " & its leveled form");
+
+        JPanel portrait = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                int w = getWidth();
+                int h = getHeight();
+                int px = 10;
+                int py = 4;
+                int pw = w - 16;
+                int ph = h - 12;
+
+                RoundRectangle2D cardRect = new RoundRectangle2D.Float(px, py, pw, ph, 6, 6);
+                Graphics2D cg = (Graphics2D) g2.create();
+                cg.clip(cardRect);
+                BufferedImage img = loadArt(def.getImage());
+                if (img != null) {
+                    drawArtCover(cg, img, px, py, pw, ph);
+                } else {
+                    cg.setPaint(new GradientPaint(px, py, new Color(110, 78, 28), px, py + ph, BG_OBSIDIAN));
+                    cg.fillRect(px, py, pw, ph);
+                }
+                cg.dispose();
+
+                // Gold border (brighter if leveled!)
+                g2.setColor(cp.leveled() ? new Color(253, 224, 71) : new Color(168, 138, 92));
+                g2.setStroke(new BasicStroke(cp.leveled() ? 2.4f : 1.6f));
+                g2.draw(cardRect);
+
+                // Bottom-left circular Level-Up Progress Medallion (matching Elise's badge in LoR!)
+                int ringSize = 30;
+                int rx = px - 8;
+                int ry = py + ph - ringSize + 4;
+
+                g2.setColor(new Color(22, 20, 24, 242));
+                g2.fillOval(rx, ry, ringSize, ringSize);
+
+                // Progress arc around medallion
+                double frac = cp.leveled()
+                        ? 1.0
+                        : (cp.threshold() > 0 ? Math.min(1.0, (double) cp.progress() / cp.threshold()) : 0.0);
+                g2.setColor(new Color(74, 64, 54));
+                g2.setStroke(new BasicStroke(2.6f));
+                g2.drawOval(rx + 1, ry + 1, ringSize - 2, ringSize - 2);
+
+                if (frac > 0.0) {
+                    g2.setColor(cp.leveled() ? new Color(253, 224, 71) : GLOW_CYAN);
+                    g2.setStroke(new BasicStroke(2.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    int sweep = (int) Math.round(-360.0 * frac);
+                    g2.drawArc(rx + 1, ry + 1, ringSize - 2, ringSize - 2, 90, sweep);
+                }
+
+                // Double upward chevron inside the medallion
+                int mcx = rx + ringSize / 2;
+                int mcy = ry + ringSize / 2;
+                g2.setColor(cp.leveled() ? new Color(253, 224, 71) : TEXT_GOLD_SOFT);
+                g2.setStroke(new BasicStroke(2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.drawPolyline(new int[]{mcx - 5, mcx, mcx + 5}, new int[]{mcy - 1, mcy - 6, mcy - 1}, 3);
+                g2.drawPolyline(new int[]{mcx - 5, mcx, mcx + 5}, new int[]{mcy + 5, mcy, mcy + 5}, 3);
+
+                g2.dispose();
+            }
+        };
+        portrait.setOpaque(false);
+        portrait.setPreferredSize(new Dimension(104, 134));
+        portrait.setMaximumSize(new Dimension(104, 134));
+        portrait.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        JLabel nameLbl = new JLabel(def.getName());
+        nameLbl.setFont(new Font("SansSerif", Font.BOLD, 12));
+        nameLbl.setForeground(TEXT_CREAM);
+        nameLbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        String progText = cp.leveled()
+                ? "★ LEVELED UP"
+                : (cp.threshold() > 0 ? (cp.progress() + " / " + cp.threshold()) : "—");
+        JLabel progLbl = new JLabel(progText);
+        progLbl.setFont(new Font("SansSerif", Font.BOLD, 11));
+        progLbl.setForeground(cp.leveled() ? new Color(253, 224, 71) : GLOW_CYAN);
+        progLbl.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        col.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                if (onInspect != null) onInspect.run();
+            }
+        });
+
+        col.add(portrait);
+        col.add(Box.createVerticalStrut(4));
+        col.add(nameLbl);
+        col.add(Box.createVerticalStrut(2));
+        col.add(progLbl);
+        return col;
+    }
+
     private void openPilePopup(String titleText, List<CardDefinition> sourceCards) {
         List<CardDefinition> cards = new ArrayList<>(sourceCards);
         Collections.reverse(cards); // most recent on top
@@ -859,7 +1305,7 @@ public class TabletopPanel extends JPanel {
                     bc,
                     opponentSide,
                     clicked -> onBoardTileClicked(trackedRef[0]),
-                    c -> CardPreviewOverlay.show(this, c, registry)
+                    c -> CardPreviewOverlay.show(this, c, bc.attachedUpgradeIds(), registry)
             );
             TrackedTile tracked = new TrackedTile(tile, ownerUsername, !opponentSide, isUnitZone);
             trackedRef[0] = tracked;
@@ -926,7 +1372,7 @@ public class TabletopPanel extends JPanel {
         confirmTargetBtn.setEnabled(false);
         confirmTargetBtn.addActionListener(e -> confirmPendingTarget());
 
-        JButton cancelTargetBtn = createCommanderButton("Cancel (ESC)", false);
+        cancelTargetBtn = createCommanderButton("Cancel (ESC)", false);
         cancelTargetBtn.setPreferredSize(new Dimension(118, 34));
         cancelTargetBtn.addActionListener(e -> cancelDragOrTargeting());
 
@@ -1019,11 +1465,353 @@ public class TabletopPanel extends JPanel {
         targetPromptDetail.setText("Click a highlighted target on the battlefield, then press Confirm.");
         confirmTargetBtn.setEnabled(false);
         confirmTargetBtn.setText("Confirm Target");
+        cancelTargetBtn.setVisible(true);
+        cancelTargetBtn.setText("Cancel (ESC)");
 
         refreshTargetHighlights();
         targetConfirmBar.setVisible(true);
         layoutBoardLayers();
         dragAndTargetOverlay.repaint();
+    }
+
+    private void enterAttackTargetingMode(BoardCardView attacker) {
+        hideServerPromptOverlay();
+        pendingTargetPlay = new PendingTargetPlay(attacker.instanceId(), attacker.card());
+        handTray.setInteractionLocked(true);
+        targetCardThumbLabel.setIcon(null);
+        targetPromptTitle.setText("DECLARE ATTACK — " + attacker.card().getName().toUpperCase());
+        targetPromptDetail.setText("Click an opposing unit or opponent header, then press Confirm Attack.");
+        confirmTargetBtn.setEnabled(false);
+        confirmTargetBtn.setText("Confirm Attack");
+        cancelTargetBtn.setVisible(true);
+        cancelTargetBtn.setText("Cancel (ESC)");
+
+        refreshTargetHighlights();
+        targetConfirmBar.setVisible(true);
+        layoutBoardLayers();
+        dragAndTargetOverlay.repaint();
+    }
+
+    private void enterServerBoardTargetingMode(MatchPromptSnapshot prompt) {
+        hideServerPromptOverlay();
+        pendingTargetPlay = new PendingTargetPlay(prompt);
+        handTray.setInteractionLocked(true);
+        targetCardThumbLabel.setIcon(null);
+        targetPromptTitle.setText(prompt.kind().replace('_', ' '));
+        targetPromptDetail.setText(prompt.message());
+        confirmTargetBtn.setEnabled(false);
+        confirmTargetBtn.setText("Confirm Target");
+        cancelTargetBtn.setVisible(prompt.optional());
+        cancelTargetBtn.setText("Skip (ESC)");
+
+        refreshTargetHighlights();
+        targetConfirmBar.setVisible(true);
+        layoutBoardLayers();
+        dragAndTargetOverlay.repaint();
+    }
+
+    /**
+     * Displays an interactive UI prompt pushed by MatchManager (#PROMPT <json>).
+     */
+    public void showServerPrompt(MatchPromptSnapshot prompt) {
+        if (prompt == null || "CLEAR".equals(prompt.kind()) || "CHOOSE_ACTION".equals(prompt.kind())) {
+            hideServerPromptOverlay();
+            if (pendingTargetPlay != null && pendingTargetPlay.mode == PendingTargetMode.SERVER_PROMPT) {
+                exitTargetingMode();
+            }
+            return;
+        }
+
+        switch (prompt.kind()) {
+            case "MULLIGAN" -> showMulliganPrompt(prompt);
+            case "OPENING_RESOURCE", "REGROUP_RESOURCE" -> showResourcePickerPrompt(prompt);
+            case "TARGET", "UPGRADE_TARGET", "ATTACK_TARGET", "SACRIFICE" -> {
+                if (canHighlightPromptOnBoard(prompt)) {
+                    enterServerBoardTargetingMode(prompt);
+                } else {
+                    showGenericChoicePrompt(prompt);
+                }
+            }
+            default -> showGenericChoicePrompt(prompt);
+        }
+    }
+
+    private boolean canHighlightPromptOnBoard(MatchPromptSnapshot prompt) {
+        if (prompt.options().isEmpty()) return false;
+        for (PromptOption opt : prompt.options()) {
+            if ("PLAYER".equals(opt.kind()) && opt.ownerUsername() != null
+                    && playerTargetComponents.containsKey(opt.ownerUsername())) {
+                continue;
+            }
+            if (opt.instanceId() != null && findTrackedTileById(opt.instanceId()) != null) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private TrackedTile findTrackedTileById(int instanceId) {
+        for (TrackedTile t : trackedTiles) {
+            if (t.tile().getBoardCard().instanceId() == instanceId) return t;
+        }
+        return null;
+    }
+
+    private void showMulliganPrompt(MatchPromptSnapshot prompt) {
+        exitTargetingMode();
+        JPanel box = createPromptDialogBox("OPENING HAND", prompt.message());
+
+        JPanel btns = new JPanel(new FlowLayout(FlowLayout.CENTER, 12, 0));
+        btns.setOpaque(false);
+
+        JButton keepBtn = createCommanderButton("Keep Hand", true);
+        keepBtn.setPreferredSize(new Dimension(155, 38));
+        keepBtn.addActionListener(e -> {
+            hideServerPromptOverlay();
+            if (listener != null) listener.onPromptReply("#keep");
+        });
+
+        JButton mullBtn = createCommanderButton("Mulligan (Redraw)", false);
+        mullBtn.setPreferredSize(new Dimension(175, 38));
+        mullBtn.addActionListener(e -> {
+            hideServerPromptOverlay();
+            if (listener != null) listener.onPromptReply("#mulligan");
+        });
+
+        btns.add(keepBtn);
+        btns.add(mullBtn);
+        box.add(btns, BorderLayout.SOUTH);
+
+        displayPromptBox(box, false); // keep hand unlocked so player can hover/read their 7 cards!
+    }
+
+    private void showResourcePickerPrompt(MatchPromptSnapshot prompt) {
+        exitTargetingMode();
+        boolean isOpening = "OPENING_RESOURCE".equals(prompt.kind());
+        int requiredMin = prompt.minChoices();
+        int requiredMax = prompt.maxChoices();
+
+        JPanel box = createPromptDialogBox(
+                isOpening ? "CHOOSE STARTING RESOURCES" : "REGROUP — OPTIONAL RESOURCE",
+                prompt.message()
+        );
+
+        Set<Integer> selectedIndices = new java.util.LinkedHashSet<>();
+        JLabel counterLabel = new JLabel("Selected: 0 / " + requiredMax);
+        counterLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+        counterLabel.setForeground(GLOW_CYAN);
+
+        JButton confirmBtn = createCommanderButton("Confirm Resource", true);
+        confirmBtn.setPreferredSize(new Dimension(175, 36));
+        confirmBtn.setEnabled(false);
+
+        JPanel cardsRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 8));
+        cardsRow.setOpaque(false);
+
+        for (PromptOption opt : prompt.options()) {
+            CardDefinition def = null;
+            if (opt.cardId() != null) {
+                try { def = registry.get(opt.cardId()); } catch (Exception ignored) {}
+            }
+            if (def != null) {
+                CardViewPanel cv = new CardViewPanel(def);
+                cv.setPreferredSize(new Dimension(126, 182));
+                cv.setClickHandlers(
+                        c -> {
+                            if (selectedIndices.contains(opt.index())) {
+                                selectedIndices.remove(opt.index());
+                                cv.setSelected(false);
+                            } else if (selectedIndices.size() < requiredMax) {
+                                selectedIndices.add(opt.index());
+                                cv.setSelected(true);
+                            } else if (requiredMax == 1) {
+                                // Swap single selection cleanly
+                                selectedIndices.clear();
+                                for (Component comp : cardsRow.getComponents()) {
+                                    if (comp instanceof CardViewPanel other) other.setSelected(false);
+                                }
+                                selectedIndices.add(opt.index());
+                                cv.setSelected(true);
+                            }
+                            counterLabel.setText("Selected: " + selectedIndices.size() + " / " + requiredMax);
+                            confirmBtn.setEnabled(selectedIndices.size() >= requiredMin && selectedIndices.size() <= requiredMax);
+                        },
+                        c -> CardPreviewOverlay.show(this, c, registry)
+                );
+                cardsRow.add(cv);
+            }
+        }
+
+        JScrollPane cardScroll = new JScrollPane(cardsRow);
+        cardScroll.setBorder(null);
+        cardScroll.setOpaque(false);
+        cardScroll.getViewport().setOpaque(false);
+        cardScroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER);
+        cardScroll.setPreferredSize(new Dimension(Math.min(780, Math.max(360, prompt.options().size() * 140)), 204));
+        box.add(cardScroll, BorderLayout.CENTER);
+
+        confirmBtn.addActionListener(e -> {
+            String joined = selectedIndices.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(","));
+            String cmd = isOpening ? ("#resource " + joined) : ("#target " + joined);
+            hideServerPromptOverlay();
+            if (listener != null) listener.onPromptReply(cmd);
+        });
+
+        JPanel footer = new JPanel(new FlowLayout(FlowLayout.CENTER, 12, 0));
+        footer.setOpaque(false);
+        footer.add(counterLabel);
+        footer.add(confirmBtn);
+        if (prompt.optional()) {
+            JButton skipBtn = createCommanderButton("Skip", false);
+            skipBtn.setPreferredSize(new Dimension(100, 36));
+            skipBtn.addActionListener(e -> {
+                hideServerPromptOverlay();
+                if (listener != null) listener.onPromptReply("#skip");
+            });
+            footer.add(skipBtn);
+        }
+        box.add(footer, BorderLayout.SOUTH);
+
+        displayPromptBox(box, true);
+    }
+
+    private void showGenericChoicePrompt(MatchPromptSnapshot prompt) {
+        exitTargetingMode();
+        JPanel box = createPromptDialogBox(prompt.kind().replace('_', ' '), prompt.message());
+
+        JPanel listPanel = new JPanel();
+        listPanel.setLayout(new BoxLayout(listPanel, BoxLayout.Y_AXIS));
+        listPanel.setOpaque(false);
+
+        for (PromptOption opt : prompt.options()) {
+            JButton optBtn = createCommanderButton(opt.label(), true);
+            optBtn.setMaximumSize(new Dimension(460, 36));
+            optBtn.setPreferredSize(new Dimension(420, 36));
+            optBtn.setAlignmentX(Component.CENTER_ALIGNMENT);
+            optBtn.addActionListener(e -> {
+                hideServerPromptOverlay();
+                if (listener != null) listener.onPromptReply("#target " + opt.index());
+            });
+            listPanel.add(optBtn);
+            listPanel.add(Box.createVerticalStrut(6));
+        }
+
+        JScrollPane scroll = new JScrollPane(listPanel);
+        scroll.setBorder(null);
+        scroll.setOpaque(false);
+        scroll.getViewport().setOpaque(false);
+        scroll.setPreferredSize(new Dimension(440, Math.min(260, Math.max(60, prompt.options().size() * 44))));
+        box.add(scroll, BorderLayout.CENTER);
+
+        if (prompt.optional()) {
+            JPanel footer = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
+            footer.setOpaque(false);
+            JButton skipBtn = createCommanderButton("Skip / Cancel", false);
+            skipBtn.setPreferredSize(new Dimension(140, 34));
+            skipBtn.addActionListener(e -> {
+                hideServerPromptOverlay();
+                if (listener != null) listener.onPromptReply("#skip");
+            });
+            footer.add(skipBtn);
+            box.add(footer, BorderLayout.SOUTH);
+        }
+
+        displayPromptBox(box, true);
+    }
+
+    private void showFriendlyPermanentActions(BoardCardView bc) {
+        JPanel box = createPromptDialogBox(
+                bc.card().getName().toUpperCase(),
+                "Choose an action for this permanent (or right-click to preview)."
+        );
+
+        JPanel btns = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
+        btns.setOpaque(false);
+
+        if (bc.canAttack()) {
+            JButton atkBtn = createCommanderButton("⚔  Attack", true);
+            atkBtn.setPreferredSize(new Dimension(135, 36));
+            atkBtn.addActionListener(e -> enterAttackTargetingMode(bc));
+            btns.add(atkBtn);
+        }
+        if (bc.hasUsableAbility()) {
+            JButton abBtn = createCommanderButton("✦  Use Ability", true);
+            abBtn.setPreferredSize(new Dimension(145, 36));
+            abBtn.addActionListener(e -> {
+                hideServerPromptOverlay();
+                if (listener != null) listener.onUseAbility(bc.instanceId());
+            });
+            btns.add(abBtn);
+        }
+        JButton closeBtn = createCommanderButton("Cancel", false);
+        closeBtn.setPreferredSize(new Dimension(96, 36));
+        closeBtn.addActionListener(e -> hideServerPromptOverlay());
+        btns.add(closeBtn);
+
+        box.add(btns, BorderLayout.SOUTH);
+        displayPromptBox(box, false);
+    }
+
+    private JPanel createPromptDialogBox(String titleText, String subtitleText) {
+        JPanel box = new JPanel(new BorderLayout(0, 12)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                RoundRectangle2D r = new RoundRectangle2D.Float(3, 3, getWidth() - 6f, getHeight() - 6f, 14, 14);
+                drawCyanGlow(g2, r, 0.85f);
+                g2.setColor(new Color(13, 16, 26, 246));
+                g2.fill(r);
+                g2.setColor(GLOW_CYAN);
+                g2.setStroke(new BasicStroke(1.6f));
+                g2.draw(r);
+                g2.dispose();
+            }
+        };
+        box.setOpaque(false);
+        box.setBorder(new EmptyBorder(16, 20, 16, 20));
+
+        JPanel header = new JPanel();
+        header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
+        header.setOpaque(false);
+
+        JLabel title = new JLabel(titleText);
+        title.setFont(new Font("Serif", Font.BOLD, 17));
+        title.setForeground(TEXT_CREAM);
+        title.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        JLabel sub = new JLabel(subtitleText);
+        sub.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        sub.setForeground(TEXT_GOLD_SOFT);
+        sub.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        header.add(title);
+        header.add(Box.createVerticalStrut(4));
+        header.add(sub);
+        box.add(header, BorderLayout.NORTH);
+        return box;
+    }
+
+    private void displayPromptBox(JPanel box, boolean lockHand) {
+        serverPromptContainer.removeAll();
+        serverPromptContainer.add(box);
+        serverPromptContainer.setVisible(true);
+        handTray.setInteractionLocked(lockHand);
+        layoutBoardLayers();
+        serverPromptContainer.revalidate();
+        serverPromptContainer.repaint();
+    }
+
+    private void hideServerPromptOverlay() {
+        if (!serverPromptContainer.isVisible()) return;
+        serverPromptContainer.setVisible(false);
+        serverPromptContainer.removeAll();
+        if (pendingTargetPlay == null) {
+            handTray.setInteractionLocked(false);
+        }
+        serverPromptContainer.revalidate();
+        serverPromptContainer.repaint();
     }
 
     private void exitTargetingMode() {
@@ -1040,16 +1828,47 @@ public class TabletopPanel extends JPanel {
 
     private void cancelDragOrTargeting() {
         if (pendingTargetPlay != null) {
-            String cardName = pendingTargetPlay.card.getName();
+            if (pendingTargetPlay.mode == PendingTargetMode.SERVER_PROMPT) {
+                if (pendingTargetPlay.serverPrompt != null && pendingTargetPlay.serverPrompt.optional()) {
+                    exitTargetingMode();
+                    if (listener != null) listener.onPromptReply("#skip");
+                }
+                return;
+            }
+            String cardName = pendingTargetPlay.card != null ? pendingTargetPlay.card.getName() : "action";
             exitTargetingMode();
-            dragAndTargetOverlay.showToast("Cancelled playing " + cardName + ".");
+            dragAndTargetOverlay.showToast("Cancelled " + cardName + ".");
+            return;
+        }
+        if (serverPromptContainer.isVisible()) {
+            // Only dismiss local action bar on ESC (server prompts use their Skip button)
+            hideServerPromptOverlay();
             return;
         }
         handTray.cancelActiveDrag();
     }
 
     private void confirmPendingTarget() {
-        if (pendingTargetPlay == null || pendingTargetPlay.selectedTarget == null) return;
+        if (pendingTargetPlay == null) return;
+
+        if (pendingTargetPlay.mode == PendingTargetMode.SERVER_PROMPT) {
+            PromptOption opt = pendingTargetPlay.selectedServerOption;
+            if (opt == null) return;
+            exitTargetingMode();
+            if (listener != null) listener.onPromptReply("#target " + opt.index());
+            return;
+        }
+
+        if (pendingTargetPlay.selectedTarget == null) return;
+
+        if (pendingTargetPlay.mode == PendingTargetMode.ATTACK) {
+            int attackerId = pendingTargetPlay.attackerInstanceId;
+            TargetSelection chosen = pendingTargetPlay.selectedTarget;
+            exitTargetingMode();
+            if (listener != null) listener.onAttack(attackerId, chosen);
+            return;
+        }
+
         int handIndex = pendingTargetPlay.handIndex;
         CardDefinition card = pendingTargetPlay.card;
         BufferedImage snapshot = pendingTargetPlay.snapshot;
@@ -1069,13 +1888,41 @@ public class TabletopPanel extends JPanel {
     }
 
     private void onBoardTileClicked(TrackedTile tracked) {
-        if (pendingTargetPlay == null || tracked == null) return;
-        if (!matchesTileTarget(pendingTargetPlay.targetFilter, tracked)) {
-            dragAndTargetOverlay.showToast("That permanent is not a legal target for " + pendingTargetPlay.card.getName() + ".");
+        if (tracked == null) return;
+
+        // If NOT currently picking a target, clicking your own permanent opens Attack / Ability controls!
+        if (pendingTargetPlay == null) {
+            if (tracked.friendly() && currentView != null && currentView.isMyTurn() && !serverPromptContainer.isVisible()) {
+                BoardCardView bc = tracked.tile().getBoardCard();
+                if (bc.canAttack() || bc.hasUsableAbility()) {
+                    showFriendlyPermanentActions(bc);
+                }
+            }
             return;
         }
 
         BoardCardView bc = tracked.tile().getBoardCard();
+
+        if (pendingTargetPlay.mode == PendingTargetMode.SERVER_PROMPT) {
+            PromptOption matched = findServerOptionForTile(pendingTargetPlay.serverPrompt, bc.instanceId());
+            if (matched == null) {
+                dragAndTargetOverlay.showToast("That permanent is not a valid target.");
+                return;
+            }
+            pendingTargetPlay.selectedServerOption = matched;
+            pendingTargetPlay.selectedComponent = tracked.tile();
+            targetPromptDetail.setText("Target: " + matched.label() + " — click Confirm.");
+            confirmTargetBtn.setEnabled(true);
+            refreshTargetHighlights();
+            dragAndTargetOverlay.repaint();
+            return;
+        }
+
+        if (!matchesTileTarget(pendingTargetPlay.targetFilter, tracked)) {
+            dragAndTargetOverlay.showToast("That permanent is not a legal target.");
+            return;
+        }
+
         TargetSelection.TargetKind kind = tracked.isUnit()
                 ? TargetSelection.TargetKind.UNIT
                 : TargetSelection.TargetKind.ARTIFACT;
@@ -1084,15 +1931,27 @@ public class TabletopPanel extends JPanel {
         pendingTargetPlay.selectedTarget = new TargetSelection(kind, tracked.ownerUsername(), bc.instanceId(), display);
         pendingTargetPlay.selectedComponent = tracked.tile();
 
-        targetPromptDetail.setText("Target: " + display + " — click Confirm to play.");
+        targetPromptDetail.setText("Target: " + display + " — click Confirm.");
         confirmTargetBtn.setEnabled(true);
-        confirmTargetBtn.setText("Confirm Target");
         refreshTargetHighlights();
         dragAndTargetOverlay.repaint();
     }
 
     private void onPlayerHudClicked(String username, boolean friendly, JComponent comp) {
         if (pendingTargetPlay == null) return;
+
+        if (pendingTargetPlay.mode == PendingTargetMode.SERVER_PROMPT) {
+            PromptOption matched = findServerOptionForPlayer(pendingTargetPlay.serverPrompt, username);
+            if (matched == null) return;
+            pendingTargetPlay.selectedServerOption = matched;
+            pendingTargetPlay.selectedComponent = comp;
+            targetPromptDetail.setText("Target: " + matched.label() + " — click Confirm.");
+            confirmTargetBtn.setEnabled(true);
+            refreshTargetHighlights();
+            dragAndTargetOverlay.repaint();
+            return;
+        }
+
         if (!matchesPlayerTarget(pendingTargetPlay.targetFilter, friendly)) {
             return;
         }
@@ -1100,9 +1959,8 @@ public class TabletopPanel extends JPanel {
         pendingTargetPlay.selectedTarget = new TargetSelection(TargetSelection.TargetKind.PLAYER, username, null, display);
         pendingTargetPlay.selectedComponent = comp;
 
-        targetPromptDetail.setText("Target: " + display + " — click Confirm to play.");
+        targetPromptDetail.setText("Target: " + display + " — click Confirm.");
         confirmTargetBtn.setEnabled(true);
-        confirmTargetBtn.setText("Confirm Target");
         refreshTargetHighlights();
         dragAndTargetOverlay.repaint();
     }
@@ -1110,7 +1968,10 @@ public class TabletopPanel extends JPanel {
     private void refreshTargetHighlights() {
         if (pendingTargetPlay == null) return;
         for (TrackedTile t : trackedTiles) {
-            if (!matchesTileTarget(pendingTargetPlay.targetFilter, t)) {
+            boolean legal = (pendingTargetPlay.mode == PendingTargetMode.SERVER_PROMPT)
+                    ? (findServerOptionForTile(pendingTargetPlay.serverPrompt, t.tile().getBoardCard().instanceId()) != null)
+                    : matchesTileTarget(pendingTargetPlay.targetFilter, t);
+            if (!legal) {
                 t.tile().setTargetState(BoardCardTilePanel.TargetState.NONE);
             } else if (pendingTargetPlay.selectedComponent == t.tile()) {
                 t.tile().setTargetState(BoardCardTilePanel.TargetState.SELECTED_TARGET);
@@ -1118,6 +1979,22 @@ public class TabletopPanel extends JPanel {
                 t.tile().setTargetState(BoardCardTilePanel.TargetState.LEGAL_TARGET);
             }
         }
+    }
+
+    private static PromptOption findServerOptionForTile(MatchPromptSnapshot prompt, int instanceId) {
+        if (prompt == null) return null;
+        for (PromptOption opt : prompt.options()) {
+            if (opt.instanceId() != null && opt.instanceId() == instanceId) return opt;
+        }
+        return null;
+    }
+
+    private static PromptOption findServerOptionForPlayer(MatchPromptSnapshot prompt, String username) {
+        if (prompt == null || username == null) return null;
+        for (PromptOption opt : prompt.options()) {
+            if ("PLAYER".equals(opt.kind()) && username.equalsIgnoreCase(opt.ownerUsername())) return opt;
+        }
+        return null;
     }
 
     private int countLegalTargets(String filter) {
@@ -1737,7 +2614,9 @@ public class TabletopPanel extends JPanel {
             setOpaque(false);
             if (clickable) {
                 setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                setToolTipText("Click to inspect " + label.toLowerCase() + " pile");
+                setToolTipText(kind == Kind.DECK
+                        ? "Click to view deck aspects, champions & remaining cards"
+                        : "Click to inspect " + label.toLowerCase() + " pile");
                 addMouseListener(new MouseAdapter() {
                     @Override
                     public void mousePressed(MouseEvent e) {
@@ -1888,8 +2767,33 @@ public class TabletopPanel extends JPanel {
                 BufferedImage snapshot, Point start, Point end, Color color, long startNanos, double durationMs
         ) {}
 
+        private static final class LevelUpFlipEffect {
+            final Point center;
+            final int w;
+            final int h;
+            final BufferedImage beforeSnap;
+            final BufferedImage afterSnap;
+            final String newName;
+            final long startNanos;
+            final double durationMs;
+            boolean midBurstFired = false;
+
+            LevelUpFlipEffect(Point center, int w, int h, BufferedImage beforeSnap, BufferedImage afterSnap,
+                              String newName, long startNanos, double durationMs) {
+                this.center = center;
+                this.w = w;
+                this.h = h;
+                this.beforeSnap = beforeSnap;
+                this.afterSnap = afterSnap;
+                this.newName = newName;
+                this.startNanos = startNanos;
+                this.durationMs = durationMs;
+            }
+        }
+
         private final List<ShockwaveEffect> shockwaves = new ArrayList<>();
         private final List<CastFlightEffect> castFlights = new ArrayList<>();
+        private final List<LevelUpFlipEffect> levelUpFlips = new ArrayList<>();
         private final javax.swing.Timer effectTimer;
 
         private String toastMessage = null;
@@ -1922,6 +2826,37 @@ public class TabletopPanel extends JPanel {
             repaint();
         }
 
+        void spawnLevelUpFlip(
+                Point center,
+                int tileW,
+                int tileH,
+                CardDefinition oldDef,
+                BoardCardView newBoardCard,
+                boolean opponentSide
+        ) {
+            if (center == null || tileW <= 0 || tileH <= 0 || oldDef == null || newBoardCard == null) return;
+            BoardCardView oldView = BoardCardView.fromDefinition(newBoardCard.instanceId(), oldDef);
+            BufferedImage beforeSnap = renderBoardTileSnapshot(oldView, opponentSide, tileW, tileH);
+            BufferedImage afterSnap = renderBoardTileSnapshot(newBoardCard, opponentSide, tileW, tileH);
+            String newName = newBoardCard.card().getName();
+            levelUpFlips.add(new LevelUpFlipEffect(
+                    center, tileW, tileH, beforeSnap, afterSnap, newName, System.nanoTime(), 980.0));
+            if (!effectTimer.isRunning()) effectTimer.start();
+            repaint();
+        }
+
+        private BufferedImage renderBoardTileSnapshot(BoardCardView bc, boolean opponentSide, int w, int h) {
+            int scale = 2;
+            BoardCardTilePanel tile = new BoardCardTilePanel(bc, opponentSide, null, null);
+            tile.setSize(w, h);
+            BufferedImage img = new BufferedImage(w * scale, h * scale, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D ig = img.createGraphics();
+            ig.scale(scale, scale);
+            tile.printAll(ig);
+            ig.dispose();
+            return img;
+        }
+
         private Color pickCastColor(CardDefinition card) {
             if (card instanceof EventDefinition ev && ev.getEffects() != null && !ev.getEffects().isEmpty()) {
                 String api = ev.getEffects().getFirst().api();
@@ -1944,7 +2879,20 @@ public class TabletopPanel extends JPanel {
                 }
                 return false;
             });
-            if (shockwaves.isEmpty() && castFlights.isEmpty()) {
+            levelUpFlips.removeIf(fl -> {
+                double t = (now - fl.startNanos) / 1_000_000.0 / fl.durationMs;
+                if (!fl.midBurstFired && t >= 0.40) {
+                    fl.midBurstFired = true;
+                    Point raised = new Point(fl.center.x, fl.center.y - 36);
+                    shockwaves.add(new ShockwaveEffect(raised, (int) (fl.w * 1.25), (int) (fl.h * 1.25), BADGE_AMBER, now, 460.0));
+                }
+                if (t >= 1.0) {
+                    shockwaves.add(new ShockwaveEffect(fl.center, fl.w, fl.h, new Color(253, 224, 71), now, 340.0));
+                    return true;
+                }
+                return false;
+            });
+            if (shockwaves.isEmpty() && castFlights.isEmpty() && levelUpFlips.isEmpty()) {
                 effectTimer.stop();
             }
             repaint();
@@ -2052,15 +3000,31 @@ public class TabletopPanel extends JPanel {
                 }
             }
 
-            // 2. Target Confirmation Mode: Curved glowing arrow to the selected target!
-            if (pendingTargetPlay != null && pendingTargetPlay.selectedComponent != null && targetConfirmBar.isVisible()) {
-                JComponent targetComp = pendingTargetPlay.selectedComponent;
-                if (targetComp.isShowing()) {
-                    Point startPt = new Point(targetConfirmBar.getX() + 48, targetConfirmBar.getY() + 10);
+            // 2. Target Confirmation Mode: Curved glowing arrow (originates from the attacking card itself for ATTACK!)
+            if (pendingTargetPlay != null && targetConfirmBar.isVisible()) {
+                Point originPt = new Point(targetConfirmBar.getX() + 48, targetConfirmBar.getY() + 10);
+                boolean isAttack = (pendingTargetPlay.mode == PendingTargetMode.ATTACK);
+
+                if (isAttack) {
+                    TrackedTile atkTracked = findTrackedTileById(pendingTargetPlay.attackerInstanceId);
+                    if (atkTracked != null && atkTracked.tile().isShowing()) {
+                        BoardCardTilePanel atkTile = atkTracked.tile();
+                        originPt = SwingUtilities.convertPoint(
+                                atkTile, atkTile.getWidth() / 2, atkTile.getHeight() / 2, this);
+                        // Highlight the attacking card with a fiery crimson-gold origin ring
+                        g2.setColor(new Color(248, 113, 113, 160));
+                        g2.setStroke(new BasicStroke(3f));
+                        g2.drawOval(originPt.x - 16, originPt.y - 16, 32, 32);
+                    }
+                }
+
+                if (pendingTargetPlay.selectedComponent != null && pendingTargetPlay.selectedComponent.isShowing()) {
+                    JComponent targetComp = pendingTargetPlay.selectedComponent;
                     Point targetCenter = SwingUtilities.convertPoint(
                             targetComp, targetComp.getWidth() / 2, targetComp.getHeight() / 2, this);
 
-                    drawTargetingArrow(g2, startPt.x, startPt.y, targetCenter.x, targetCenter.y);
+                    drawTargetingArrow(g2, originPt.x, originPt.y, targetCenter.x, targetCenter.y,
+                            isAttack ? new Color(248, 113, 113) : new Color(250, 204, 21));
                 }
             }
 
@@ -2122,6 +3086,67 @@ public class TabletopPanel extends JPanel {
                 }
             }
 
+            // 4b. Champion Level-Up Rise-and-Flip Animation!
+            for (LevelUpFlipEffect fl : levelUpFlips) {
+                double t = Math.min(1.0, (now - fl.startNanos) / 1_000_000.0 / fl.durationMs);
+
+                // Elevation & scale: rises smoothly (0..0.24), hovers (0.24..0.78), settles back down (0.78..1.0)
+                double lift;
+                if (t < 0.24) {
+                    double p = t / 0.24;
+                    lift = 1.0 - Math.pow(1.0 - p, 3.0);
+                } else if (t < 0.78) {
+                    lift = 1.0;
+                } else {
+                    double p = (t - 0.78) / 0.22;
+                    lift = 1.0 - (p * p * (3.0 - 2.0 * p));
+                }
+
+                double yOffset = -36.0 * lift;
+                double scale = 1.0 + 0.30 * lift;
+
+                // Horizontal 3D flip across t = 0.24 .. 0.56 (midpoint swap at t = 0.40)
+                double flipScaleX = 1.0;
+                boolean showLeveled = t >= 0.40;
+                if (t >= 0.24 && t <= 0.56) {
+                    double fp = (t - 0.24) / 0.32; // 0 .. 1
+                    flipScaleX = Math.max(0.04, Math.abs(Math.cos(fp * Math.PI)));
+                }
+
+                double cx = fl.center.x;
+                double cy = fl.center.y + yOffset;
+
+                // Radiant golden aura behind rising champion
+                int auraAlpha = (int) Math.round(130 * lift);
+                g2.setColor(new Color(250, 204, 21, auraAlpha));
+                int aw = (int) Math.round(fl.w * scale * flipScaleX) + 14;
+                int ah = (int) Math.round(fl.h * scale) + 14;
+                g2.fill(new RoundRectangle2D.Float((float) (cx - aw / 2.0), (float) (cy - ah / 2.0), aw, ah, 16, 16));
+
+                // Draw flipping card snapshot
+                BufferedImage snap = showLeveled ? fl.afterSnap : fl.beforeSnap;
+                Graphics2D cg = (Graphics2D) g2.create();
+                cg.translate(cx, cy);
+                cg.scale(scale * flipScaleX, scale);
+                cg.drawImage(snap, -fl.w / 2, -fl.h / 2, fl.w, fl.h, null);
+
+                // Bright golden flash right around the flip midpoint (t = 0.32 .. 0.52)
+                if (t >= 0.32 && t <= 0.52) {
+                    double flash = 1.0 - Math.abs(t - 0.40) / 0.12;
+                    if (flash > 0.0) {
+                        cg.setColor(new Color(254, 249, 195, (int) Math.round(210 * flash)));
+                        cg.fillRoundRect(-fl.w / 2, -fl.h / 2, fl.w, fl.h, 12, 12);
+                    }
+                }
+                cg.dispose();
+
+                // "LEVEL UP!" pill below the floating champion once flipped
+                if (showLeveled && t < 0.88) {
+                    drawFloatingPill(g2, "★ LEVEL UP — " + fl.newName + "!",
+                            (int) cx, (int) (cy + (fl.h * scale) / 2.0 + 18), BADGE_AMBER);
+                }
+            }
+
             // 5. Auto-fading Toast Banner
             if (toastMessage != null && !toastMessage.isBlank()) {
                 int ty = h - SELF_HUD_H - 34;
@@ -2131,18 +3156,18 @@ public class TabletopPanel extends JPanel {
             g2.dispose();
         }
 
-        private void drawTargetingArrow(Graphics2D g2, int x1, int y1, int x2, int y2) {
+        private void drawTargetingArrow(Graphics2D g2, int x1, int y1, int x2, int y2, Color coreColor) {
             double mx = (x1 + x2) / 2.0;
             double my = Math.min(y1, y2) - 48.0;
             QuadCurve2D curve = new QuadCurve2D.Double(x1, y1, mx, my, x2, y2);
 
-            // Outer golden-cyan glow
-            g2.setColor(new Color(250, 204, 21, 70));
+            // Outer glow
+            g2.setColor(new Color(coreColor.getRed(), coreColor.getGreen(), coreColor.getBlue(), 75));
             g2.setStroke(new BasicStroke(10f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
             g2.draw(curve);
 
             // Crisp dashed core
-            g2.setColor(new Color(250, 204, 21, 235));
+            g2.setColor(new Color(coreColor.getRed(), coreColor.getGreen(), coreColor.getBlue(), 238));
             g2.setStroke(new BasicStroke(3.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND,
                     10f, new float[]{10f, 6f}, 0f));
             g2.draw(curve);
@@ -2155,14 +3180,14 @@ public class TabletopPanel extends JPanel {
             int ax2 = (int) Math.round(x2 - headLen * Math.cos(angle + Math.PI / 6));
             int ay2 = (int) Math.round(y2 - headLen * Math.sin(angle + Math.PI / 6));
             Polygon head = new Polygon(new int[]{x2, ax1, ax2}, new int[]{y2, ay1, ay2}, 3);
-            g2.setColor(new Color(250, 204, 21));
+            g2.setColor(coreColor);
             g2.fillPolygon(head);
             g2.setColor(Color.WHITE);
             g2.setStroke(new BasicStroke(1.2f));
             g2.drawPolygon(head);
 
             // Glowing reticle ring at destination
-            g2.setColor(new Color(250, 204, 21, 180));
+            g2.setColor(new Color(coreColor.getRed(), coreColor.getGreen(), coreColor.getBlue(), 185));
             g2.setStroke(new BasicStroke(2f));
             g2.drawOval(x2 - 12, y2 - 12, 24, 24);
         }
@@ -2183,6 +3208,268 @@ public class TabletopPanel extends JPanel {
             g2.draw(pill);
             g2.setColor(TEXT_CREAM);
             g2.drawString(text, px + 14, py + (ph - fm.getHeight()) / 2 + fm.getAscent());
+        }
+    }
+
+    /**
+     * Full-board animated Victory / Defeat / Draw screen shown when a match enters END.
+     */
+    private static class MatchResultOverlay extends JPanel {
+        private final Runnable onReturnToMenu;
+        private final Runnable onReviewBoard;
+
+        private boolean isVictory = false;
+        private boolean isDraw = false;
+        private Color accentColor = BADGE_AMBER;
+        private double openProgress = 0.0;
+        private long openStartNanos = 0L;
+        private final javax.swing.Timer fadeTimer;
+
+        private final JLabel titleLabel = new JLabel("VICTORY", SwingConstants.CENTER);
+        private final JLabel subtitleLabel = new JLabel("", SwingConstants.CENTER);
+        private final JPanel statsRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 14, 0));
+        private final JPanel emblemCanvas;
+
+        MatchResultOverlay(Runnable onReturnToMenu, Runnable onReviewBoard) {
+            this.onReturnToMenu = onReturnToMenu;
+            this.onReviewBoard = onReviewBoard;
+
+            setOpaque(false);
+            setLayout(new GridBagLayout());
+
+            fadeTimer = new javax.swing.Timer(16, e -> {
+                double elapsedMs = (System.nanoTime() - openStartNanos) / 1_000_000.0;
+                openProgress = Math.min(1.0, elapsedMs / 320.0);
+                repaint();
+                if (openProgress >= 1.0) {
+                    ((javax.swing.Timer) e.getSource()).stop();
+                }
+            });
+
+            // Center framed banner card
+            JPanel card = new JPanel() {
+                @Override
+                protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    int w = getWidth();
+                    int h = getHeight();
+                    RoundRectangle2D r = new RoundRectangle2D.Float(4, 4, w - 8f, h - 8f, 18, 18);
+
+                    // Radiant outer aura matching outcome
+                    g2.setColor(new Color(accentColor.getRed(), accentColor.getGreen(), accentColor.getBlue(), 55));
+                    g2.setStroke(new BasicStroke(10f));
+                    g2.draw(r);
+                    g2.setColor(new Color(accentColor.getRed(), accentColor.getGreen(), accentColor.getBlue(), 120));
+                    g2.setStroke(new BasicStroke(4f));
+                    g2.draw(r);
+
+                    // Dark obsidian radial gradient interior
+                    g2.setPaint(new GradientPaint(0, 0, new Color(20, 24, 38, 250), 0, h, new Color(11, 13, 21, 252)));
+                    g2.fill(r);
+
+                    // Subtle inner hairline frame
+                    g2.setColor(new Color(accentColor.getRed(), accentColor.getGreen(), accentColor.getBlue(), 210));
+                    g2.setStroke(new BasicStroke(1.8f));
+                    g2.draw(r);
+                    g2.setColor(new Color(accentColor.getRed(), accentColor.getGreen(), accentColor.getBlue(), 70));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(new RoundRectangle2D.Float(11, 11, w - 22f, h - 22f, 12, 12));
+                    g2.dispose();
+                }
+            };
+            card.setOpaque(false);
+            card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
+            card.setBorder(new EmptyBorder(26, 36, 26, 36));
+            card.setPreferredSize(new Dimension(470, 325));
+
+            emblemCanvas = new JPanel() {
+                @Override
+                protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    int cx = getWidth() / 2;
+                    int cy = getHeight() / 2;
+                    drawEmblem(g2, cx, cy);
+                    g2.dispose();
+                }
+            };
+            emblemCanvas.setOpaque(false);
+            emblemCanvas.setPreferredSize(new Dimension(80, 56));
+            emblemCanvas.setMaximumSize(new Dimension(120, 56));
+            emblemCanvas.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+            titleLabel.setFont(new Font("Serif", Font.BOLD, 42));
+            titleLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+            subtitleLabel.setFont(new Font("SansSerif", Font.PLAIN, 14));
+            subtitleLabel.setForeground(TEXT_CREAM);
+            subtitleLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+            statsRow.setOpaque(false);
+            statsRow.setAlignmentX(Component.CENTER_ALIGNMENT);
+            statsRow.setMaximumSize(new Dimension(420, 48));
+
+            JPanel buttonsRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 12, 0));
+            buttonsRow.setOpaque(false);
+            buttonsRow.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+            JButton menuBtn = createCommanderButton("Return to Menu", true);
+            menuBtn.setPreferredSize(new Dimension(175, 40));
+            menuBtn.addActionListener(e -> {
+                if (this.onReturnToMenu != null) this.onReturnToMenu.run();
+            });
+
+            JButton reviewBtn = createCommanderButton("Review Board", false);
+            reviewBtn.setPreferredSize(new Dimension(150, 40));
+            reviewBtn.addActionListener(e -> {
+                if (this.onReviewBoard != null) this.onReviewBoard.run();
+            });
+
+            buttonsRow.add(menuBtn);
+            buttonsRow.add(reviewBtn);
+
+            card.add(emblemCanvas);
+            card.add(Box.createVerticalStrut(4));
+            card.add(titleLabel);
+            card.add(Box.createVerticalStrut(6));
+            card.add(subtitleLabel);
+            card.add(Box.createVerticalStrut(18));
+            card.add(statsRow);
+            card.add(Box.createVerticalStrut(22));
+            card.add(buttonsRow);
+
+            add(card);
+        }
+
+        void showResult(MatchView view) {
+            this.isDraw = view.isDraw();
+            this.isVictory = view.isVictory();
+
+            if (isDraw) {
+                accentColor = new Color(148, 163, 184);
+                titleLabel.setText("DRAW");
+                titleLabel.setForeground(new Color(226, 232, 240));
+                subtitleLabel.setText("The battle ended in a tie on Round " + Math.max(1, view.roundNumber()) + ".");
+            } else if (isVictory) {
+                accentColor = BADGE_AMBER;
+                titleLabel.setText("VICTORY");
+                titleLabel.setForeground(new Color(253, 224, 71));
+                String oppNames = view.opponents().isEmpty()
+                        ? "your opponent"
+                        : view.opponents().stream().map(PlayerBoardView::username).collect(java.util.stream.Collectors.joining(", "));
+                subtitleLabel.setText("You defeated " + oppNames + " on Round " + Math.max(1, view.roundNumber()) + "!");
+            } else {
+                accentColor = new Color(239, 68, 68);
+                titleLabel.setText("DEFEAT");
+                titleLabel.setForeground(new Color(248, 113, 113));
+                String winnerName = (view.winner() != null && !view.winner().isBlank()) ? view.winner() : "Your opponent";
+                subtitleLabel.setText(winnerName + " claimed victory on Round " + Math.max(1, view.roundNumber()) + ".");
+            }
+
+            statsRow.removeAll();
+            if (view.self() != null) {
+                statsRow.add(createStatPill("FINAL HP", Math.max(0, view.self().hp()) + " / " + view.self().maxHp()));
+                statsRow.add(createStatPill("ROUNDS", String.valueOf(Math.max(1, view.roundNumber()))));
+                statsRow.add(createStatPill("DECK LEFT", String.valueOf(view.self().deckCount())));
+            }
+            statsRow.revalidate();
+
+            openProgress = 0.0;
+            openStartNanos = System.nanoTime();
+            setVisible(true);
+            fadeTimer.restart();
+            revalidate();
+            repaint();
+        }
+
+        private JPanel createStatPill(String label, String value) {
+            JPanel p = new JPanel();
+            p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
+            p.setBackground(new Color(18, 22, 34));
+            p.setBorder(new CompoundBorder(
+                    new LineBorder(BORDER_HAIRLINE, 1, true),
+                    new EmptyBorder(6, 14, 6, 14)
+            ));
+            JLabel l = new JLabel(label);
+            l.setFont(new Font("SansSerif", Font.BOLD, 9));
+            l.setForeground(TEXT_MUTED);
+            l.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+            JLabel v = new JLabel(value);
+            v.setFont(new Font("SansSerif", Font.BOLD, 14));
+            v.setForeground(TEXT_CREAM);
+            v.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+            p.add(l);
+            p.add(Box.createVerticalStrut(2));
+            p.add(v);
+            return p;
+        }
+
+        private void drawEmblem(Graphics2D g2, int cx, int cy) {
+            if (isVictory) {
+                // Golden crown emblem
+                Polygon crown = new Polygon(
+                        new int[]{cx - 24, cx - 18, cx - 8, cx, cx + 8, cx + 18, cx + 24, cx + 20, cx - 20},
+                        new int[]{cy + 14, cy - 12, cy + 2, cy - 18, cy + 2, cy - 12, cy + 14, cy + 18, cy + 18},
+                        9
+                );
+                g2.setColor(new Color(250, 204, 21));
+                g2.fillPolygon(crown);
+                g2.setColor(new Color(254, 249, 195));
+                g2.setStroke(new BasicStroke(1.6f));
+                g2.drawPolygon(crown);
+            } else if (isDraw) {
+                // Silver balanced diamond
+                Polygon d = new Polygon(
+                        new int[]{cx, cx + 20, cx, cx - 20},
+                        new int[]{cy - 20, cy, cy + 20, cy},
+                        4
+                );
+                g2.setColor(new Color(148, 163, 184));
+                g2.fillPolygon(d);
+                g2.setColor(Color.WHITE);
+                g2.setStroke(new BasicStroke(1.5f));
+                g2.drawPolygon(d);
+            } else {
+                // Crimson cracked shield emblem
+                Polygon shield = new Polygon(
+                        new int[]{cx - 18, cx + 18, cx + 18, cx, cx - 18},
+                        new int[]{cy - 18, cy - 18, cy + 2, cy + 20, cy + 2},
+                        5
+                );
+                g2.setColor(new Color(185, 28, 28));
+                g2.fillPolygon(shield);
+                g2.setColor(new Color(248, 113, 113));
+                g2.setStroke(new BasicStroke(1.8f));
+                g2.drawPolygon(shield);
+                // Crack line across shield
+                g2.setColor(new Color(13, 15, 24));
+                g2.setStroke(new BasicStroke(2.6f));
+                g2.drawPolyline(
+                        new int[]{cx - 4, cx + 5, cx - 3, cx + 4},
+                        new int[]{cy - 16, cy - 4, cy + 4, cy + 16},
+                        4
+                );
+            }
+        }
+
+        @Override
+        public void removeNotify() {
+            if (fadeTimer.isRunning()) fadeTimer.stop();
+            super.removeNotify();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            double ease = 1.0 - Math.pow(1.0 - openProgress, 3.0);
+            int bgAlpha = (int) Math.round(196 * ease);
+            g2.setColor(new Color(8, 10, 18, bgAlpha));
+            g2.fillRect(0, 0, getWidth(), getHeight());
+            g2.dispose();
+            super.paintComponent(g);
         }
     }
 

@@ -15,6 +15,7 @@ public class UnitDefinition extends CardDefinition{
     private Set<String> keywords = Set.of();
     private List<TriggerSpec> triggers = List.of();
     private List<ActivatedAbilitySpec> activatedAbilities = List.of();
+    private List<AuraSpec> auras = List.of();
 
     @JsonSetter(value = "keywords", nulls = Nulls.AS_EMPTY, contentNulls = Nulls.FAIL)
     private void setKeywords(Set<String> rawKeywords) {
@@ -34,4 +35,5 @@ public class UnitDefinition extends CardDefinition{
     public Set<String> getKeywords(){ return keywords;}
     public List<TriggerSpec> getTriggers(){ return triggers;}
     public List<ActivatedAbilitySpec> getActivatedAbilities(){ return activatedAbilities;}
+    public List<AuraSpec> getAuras(){ return auras == null ? List.of() : auras;}
 }

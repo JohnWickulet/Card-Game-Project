@@ -412,4 +412,156 @@ public final class UiTheme {
             g2.dispose();
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Shared Keyword Symbols, Display Names & Rule Explanations
+    // -------------------------------------------------------------------------
+    public static String keywordDisplayName(String keyword) {
+        if (keyword == null || keyword.isBlank()) return "";
+        String key = keyword.trim().toUpperCase().replace('-', '_').replace(' ', '_');
+        return switch (key) {
+            case "GUARD", "SENTINEL" -> "Guard";
+            case "EQUIP"             -> "Equip";
+            case "SABOTEUR"          -> "Saboteur";
+            case "DEATHTOUCH"        -> "Deathtouch";
+            case "FIRST_STRIKE"      -> "First Strike";
+            case "DOUBLE_STRIKE"     -> "Double Strike";
+            case "FLYING"            -> "Flying";
+            case "HASTE"             -> "Haste";
+            case "LIFELINK"          -> "Lifelink";
+            case "REACH"             -> "Reach";
+            case "TRAMPLE"           -> "Trample";
+            default -> {
+                String clean = key.replace('_', ' ').toLowerCase();
+                yield Character.toUpperCase(clean.charAt(0)) + clean.substring(1);
+            }
+        };
+    }
+
+    public static String keywordDescription(String keyword) {
+        if (keyword == null || keyword.isBlank()) return "";
+        String key = keyword.trim().toUpperCase().replace('-', '_').replace(' ', '_');
+        return switch (key) {
+            case "GUARD", "SENTINEL" -> "Opponents must attack this unit before attacking other units or your player.";
+            case "EQUIP"             -> "Attach this Equipment to a unit to grant its stats, keywords, and effects while attached.";
+            case "SABOTEUR"          -> "Ignores enemy Guard units when choosing an attack target.";
+            case "DEATHTOUCH"        -> "Any amount of damage this unit deals to another unit is enough to destroy it.";
+            case "FIRST_STRIKE"      -> "Deals combat damage first, before units without First Strike.";
+            case "DOUBLE_STRIKE"     -> "Deals both First Strike and regular combat damage in the same attack.";
+            case "FLYING"            -> "Can only be targeted or blocked in combat by units with Flying or Reach.";
+            case "HASTE"             -> "Can attack on the same turn it enters the battlefield.";
+            case "LIFELINK"          -> "Damage dealt by this unit also heals your player (up to 40 HP).";
+            case "REACH"             -> "Can target and block units with Flying.";
+            case "TRAMPLE"           -> "Excess combat damage dealt past a defending unit's Health hits the defending player.";
+            default -> "Special unit keyword.";
+        };
+    }
+
+    /**
+     * Draws a compact vector symbol for any of the 10 official game keywords.
+     */
+    public static void drawKeywordSymbol(Graphics2D g2, String keyword, int x, int y, int s) {
+        if (keyword == null || keyword.isBlank() || s <= 0) return;
+        String key = keyword.trim().toUpperCase().replace('-', '_').replace(' ', '_');
+        int cx = x + s / 2;
+        int cy = y + s / 2;
+        int r = Math.max(3, s / 2 - 2);
+
+        switch (key) {
+            case "GUARD", "SENTINEL", "TAUNT", "BARRIER" -> {
+                g2.setColor(new Color(226, 232, 240));
+                Polygon shield = new Polygon(
+                        new int[]{cx - r, cx + r, cx + r, cx, cx - r},
+                        new int[]{cy - r + 1, cy - r + 1, cy + 1, cy + r + 1, cy + 1},
+                        5
+                );
+                g2.fillPolygon(shield);
+            }
+            case "EQUIP" -> {
+                // Gleaming diagonal sword & golden crossguard (Equipment keyword icon)
+                g2.setColor(new Color(226, 232, 240));
+                g2.setStroke(new BasicStroke(2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.drawLine(cx - r + 1, cy + r - 1, cx + r - 1, cy - r + 1);
+                g2.setColor(new Color(250, 204, 21));
+                g2.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.drawLine(cx - r, cy + 1, cx - 1, cy + r);
+            }
+            case "HASTE", "QUICK_ATTACK", "RUSH" -> {
+                g2.setColor(new Color(56, 189, 248));
+                Polygon bolt = new Polygon(
+                        new int[]{cx + 1, cx - r + 1, cx, cx - 2, cx + r - 1, cx},
+                        new int[]{cy - r, cy + 1, cy + 1, cy + r, cy - 1, cy - 1},
+                        6
+                );
+                g2.fillPolygon(bolt);
+            }
+            case "OVERWHELM", "TRAMPLE" -> {
+                g2.setColor(new Color(249, 115, 22));
+                Polygon axe = new Polygon(
+                        new int[]{cx, cx + r, cx, cx - r},
+                        new int[]{cy - r, cy, cy + r, cy},
+                        4
+                );
+                g2.fillPolygon(axe);
+            }
+            case "LIFELINK", "REGENERATION", "LIFESTEAL" -> {
+                g2.setColor(new Color(74, 222, 128));
+                int arm = Math.max(2, s / 5);
+                g2.fillRect(cx - arm / 2, cy - r, arm, r * 2);
+                g2.fillRect(cx - r, cy - arm / 2, r * 2, arm);
+            }
+            case "DEATHTOUCH" -> {
+                g2.setColor(new Color(192, 132, 252));
+                g2.fillOval(cx - r + 1, cy - r + 2, (r - 1) * 2, (r - 1) * 2);
+                g2.setColor(new Color(15, 23, 42));
+                g2.fillOval(cx - 3, cy - 1, 2, 2);
+                g2.fillOval(cx + 1, cy - 1, 2, 2);
+            }
+            case "FIRST_STRIKE" -> {
+                g2.setColor(new Color(250, 204, 21));
+                Polygon spear = new Polygon(
+                        new int[]{cx + r, cx - r + 1, cx - 2, cx - r + 1},
+                        new int[]{cy, cy - r + 1, cy, cy + r - 1},
+                        4
+                );
+                g2.fillPolygon(spear);
+            }
+            case "DOUBLE_STRIKE" -> {
+                g2.setColor(new Color(250, 204, 21));
+                g2.setStroke(new BasicStroke(2f));
+                g2.drawPolyline(new int[]{cx - r, cx - 1, cx - r}, new int[]{cy - r + 2, cy, cy + r - 2}, 3);
+                g2.drawPolyline(new int[]{cx, cx + r, cx}, new int[]{cy - r + 2, cy, cy + r - 2}, 3);
+            }
+            case "FLYING" -> {
+                g2.setColor(new Color(125, 211, 252));
+                Polygon wings = new Polygon(
+                        new int[]{cx - r, cx - 2, cx, cx + 2, cx + r, cx + 2, cx, cx - 2},
+                        new int[]{cy - r + 2, cy - 1, cy - 3, cy - 1, cy - r + 2, cy + r - 2, cy + 1, cy + r - 2},
+                        8
+                );
+                g2.fillPolygon(wings);
+            }
+            case "REACH" -> {
+                g2.setColor(new Color(163, 230, 53));
+                g2.setStroke(new BasicStroke(1.8f));
+                g2.drawLine(cx, cy + r, cx, cy - r);
+                g2.drawPolyline(new int[]{cx - r + 2, cx, cx + r - 2}, new int[]{cy - 1, cy - r, cy - 1}, 3);
+            }
+            case "SABOTEUR" -> {
+                g2.setColor(new Color(248, 113, 113));
+                g2.setStroke(new BasicStroke(2.2f));
+                g2.drawLine(cx - r + 1, cy + r - 1, cx + r - 1, cy - r + 1);
+                g2.drawLine(cx - 2, cy - 2, cx + 2, cy + 2);
+            }
+            default -> {
+                g2.setColor(ACCENT_GOLD);
+                g2.fillOval(x + 1, y + 1, s - 2, s - 2);
+                g2.setColor(Color.BLACK);
+                g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(9, s / 2)));
+                FontMetrics fm = g2.getFontMetrics();
+                String ch = key.substring(0, 1);
+                g2.drawString(ch, x + (s - fm.stringWidth(ch)) / 2, y + (s - fm.getHeight()) / 2 + fm.getAscent());
+            }
+        }
+    }
 }

@@ -84,17 +84,52 @@ public class CardSpecs {
     public record ModifierSpec(String stat, int value, Duration duration) {}
 
     /**
+     * Continuous board aura (mirrors MTG Forge's S:Mode$ Continuous | Affected$ ...).
+     * Active automatically while the source permanent is alive on BOARD.
+     */
+    public record AuraSpec(
+            String affected,
+            int powerBonus,
+            int healthBonus,
+            Set<String> grantedKeywords,
+            String description
+    ) {
+        public AuraSpec {
+            grantedKeywords = grantedKeywords == null ? Set.of() : Set.copyOf(grantedKeywords);
+        }
+    }
+
+    /**
      * Shared champion level-up progress trigger and target form.
+     * Supported modes:
+     * - "CHANGES_ZONE": counts zone transitions matching origin/destination/validCard.
+     * - "ATTACK": counts attacks declared by units matching validCard (e.g. "SELF" or "UNIT.YOU_CTRL").
+     * - "PHASE": counts phase ticks matching phase ("ROUND_START", "ROUND_END", "TURN_START", "TURN_END").
+     * Optional levelUpPhase restricts flipping to that phase (e.g. "ROUND_START" or "ROUND_END").
      */
     public record LevelUpSpec(
             String mode,
+            String phase,
             Zone origin,
             Zone destination,
             String validCard,
             int threshold,
             String leveledFormId,
-            boolean boardOnly
-    ) {}
+            boolean boardOnly,
+            String levelUpPhase
+    ) {
+        public LevelUpSpec(
+                String mode,
+                Zone origin,
+                Zone destination,
+                String validCard,
+                int threshold,
+                String leveledFormId,
+                boolean boardOnly
+        ) {
+            this(mode, null, origin, destination, validCard, threshold, leveledFormId, boardOnly, null);
+        }
+    }
 
     public static final class Keywords {
         public static final String GUARD         = "GUARD"; // SWU-style Sentinel

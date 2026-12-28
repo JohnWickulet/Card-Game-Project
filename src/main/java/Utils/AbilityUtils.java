@@ -56,8 +56,8 @@ public class AbilityUtils {
                 case "HEAL":
                     for (Object target : targets) {
                         if (target instanceof PlayerInstance player) {
-                            if (effect.amount() > 0) {
-                                player.hp += effect.amount();
+                            if (effect.amount() > 0 && player.hp < 40) {
+                                player.hp = Math.min(player.hp + effect.amount(), 40);
                             }
                         } else if (target instanceof UnitInstance unit
                                 && unit.getZone() == Zone.BOARD

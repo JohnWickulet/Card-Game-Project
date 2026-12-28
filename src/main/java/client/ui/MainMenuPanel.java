@@ -37,6 +37,7 @@ public class MainMenuPanel extends JPanel {
             Consumer<DeckData> onEditDeck,
             Runnable onNewDeck,
             BiConsumer<DeckData, List<String>> onLaunchMatch,
+            PlayTabPanel.NetworkMatchLauncher onLaunchNetworkMatch,
             Runnable onLogout
     ) {
         setLayout(new BorderLayout());
@@ -44,7 +45,7 @@ public class MainMenuPanel extends JPanel {
 
         // Create the 4 tab pages
         homeTab    = new HomeTabPanel();
-        playTab    = new PlayTabPanel(backend, onLaunchMatch);
+        playTab    = new PlayTabPanel(backend, onLaunchMatch, onLaunchNetworkMatch);
         decksTab   = new DecksTabPanel(backend, registry, onEditDeck, onNewDeck);
         profileTab = new ProfileTabPanel(backend);
 

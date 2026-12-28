@@ -30,9 +30,13 @@ public class CardViewPanel extends JPanel {
 
     public enum AvailabilityState { AVAILABLE, DIMMED, GRAYSCALE }
 
+    public record KeywordHitbox(String keyword, Rectangle bounds) {}
+
     private boolean selected = false;
     private AvailabilityState availability = AvailabilityState.AVAILABLE;
+    private String availabilityTooltip = null;
     private final Color typeColor;
+    private final List<KeywordHitbox> lastKeywordHitboxes = new ArrayList<>();
 
     // 1. Deckbuilder / Library / Hand constructor (base stats)
     public CardViewPanel(CardDefinition card) {
@@ -59,6 +63,24 @@ public class CardViewPanel extends JPanel {
         setOpaque(false);
         setPreferredSize(new Dimension(190, 275));
         setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+
+        addMouseMotionListener(new java.awt.event.MouseMotionAdapter() {
+            @Override
+            public void mouseMoved(MouseEvent e) {
+                for (KeywordHitbox hb : lastKeywordHitboxes) {
+                    if (hb.bounds().contains(e.getPoint())) {
+                        setToolTipText("<html><b>" + UiTheme.keywordDisplayName(hb.keyword())
+                                + "</b><br>" + UiTheme.keywordDescription(hb.keyword()) + "</html>");
+                        return;
+                    }
+                }
+                setToolTipText(availability == AvailabilityState.AVAILABLE ? null : availabilityTooltip);
+            }
+        });
+    }
+
+    public List<KeywordHitbox> getLastKeywordHitboxes() {
+        return List.copyOf(lastKeywordHitboxes);
     }
 
     public CardDefinition getCard() {
@@ -78,6 +100,7 @@ public class CardViewPanel extends JPanel {
      */
     public void setAvailability(AvailabilityState state, String reasonTooltip) {
         this.availability = (state != null) ? state : AvailabilityState.AVAILABLE;
+        this.availabilityTooltip = reasonTooltip;
         setToolTipText(this.availability == AvailabilityState.AVAILABLE ? null : reasonTooltip);
         repaint();
     }
@@ -105,8 +128,8 @@ public class CardViewPanel extends JPanel {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
-        if (availability == AvailabilityState.GRAYSCALE) {
-            // 2x HiDPI buffer so grayed-out cards stay sharp on Windows display scaling
+        if (availability == AvailabilityState.GRAYSCALE || exhausted) {
+            // 2x HiDPI buffer so grayed-out / exhausted cards stay sharp on Windows display scaling
             int scale = 2;
             BufferedImage buf = new BufferedImage(w * scale, h * scale, BufferedImage.TYPE_INT_ARGB);
             Graphics2D cg = buf.createGraphics();
@@ -116,8 +139,15 @@ public class CardViewPanel extends JPanel {
             desaturateInPlace(buf);
 
             Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
             g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.85f));
+            if (exhausted) {
+                g2.translate(w / 2.0, h / 2.0);
+                g2.rotate(Math.toRadians(7.0));
+                g2.scale(0.93, 0.93);
+                g2.translate(-w / 2.0, -h / 2.0);
+            }
             g2.drawImage(buf, 0, 0, w, h, null);
             g2.dispose();
             return;
@@ -151,30 +181,56 @@ public class CardViewPanel extends JPanel {
         // 2. Measure bottom content so it packs as low as possible
         int badgeW = Math.max(34, w / 5);
         int badgeH = Math.max(30, h / 8);
-        boolean isUnit = (card instanceof UnitDefinition);
-        int bottomSafeY = isUnit ? (h - pad - badgeH - 6) : (h - pad - 12);
+        boolean hasBottomStats = (card instanceof UnitDefinition) || (card instanceof UpgradeDefinition);
+        int bottomSafeY = hasBottomStats ? (h - pad - badgeH - 6) : (h - pad - 12);
         int textX = pad + 12;
         int textMaxW = w - pad * 2 - 24;
 
         Font nameFont = new Font("SansSerif", Font.BOLD, Math.max(12, w / 14));
         Font bodyFont = new Font("SansSerif", Font.PLAIN, Math.max(10, w / 19));
-        Font levelHeaderFont = new Font("SansSerif", Font.BOLD, Math.max(8, w / 24));
+        Font sectionHeaderFont = new Font("SansSerif", Font.BOLD, Math.max(8, w / 24));
         FontMetrics nameFm = g2.getFontMetrics(nameFont);
         FontMetrics bodyFm = g2.getFontMetrics(bodyFont);
-        FontMetrics levelHeaderFm = g2.getFontMetrics(levelHeaderFont);
+        FontMetrics sectionHeaderFm = g2.getFontMetrics(sectionHeaderFont);
         int lineH = bodyFm.getHeight();
-        int levelHeaderH = levelHeaderFm.getHeight() + 4;
+        int sectionHeaderH = sectionHeaderFm.getHeight() + 4;
 
-        Set<String> keywords = (card instanceof UnitDefinition u && u.getKeywords() != null)
-                ? u.getKeywords() : Set.of();
+        Set<String> keywords = Set.of();
+        if (card instanceof UnitDefinition u && u.getKeywords() != null) {
+            keywords = u.getKeywords();
+        } else if (card instanceof UpgradeDefinition up) {
+            Set<String> equipKws = new LinkedHashSet<>();
+            equipKws.add("EQUIP");
+            if (up.getGrantedKeywords() != null) {
+                equipKws.addAll(up.getGrantedKeywords());
+            }
+            keywords = equipKws;
+        }
         boolean hasKeywords = !keywords.isEmpty();
         boolean hasLevelUp = (card instanceof ChampionDefinition c && c.getLevelUp() != null);
+        boolean isUpgrade = (card instanceof UpgradeDefinition);
 
-        List<String> abilityLines = wrapLines(bodyFm, buildAbilitiesText(), textMaxW);
-        List<String> levelLines = hasLevelUp
-                ? wrapLines(bodyFm, buildLevelUpConditionText((ChampionDefinition) card), textMaxW)
-                : List.of();
-        boolean hasBody = !abilityLines.isEmpty() || !levelLines.isEmpty();
+        List<String> primaryLines = isUpgrade
+                ? wrapLines(bodyFm, buildUpgradeAttachText((UpgradeDefinition) card), textMaxW)
+                : wrapLines(bodyFm, buildAbilitiesText(), textMaxW);
+
+        String secondaryDividerLabel = null;
+        Color secondaryDividerColor = UiTheme.ACCENT_GOLD;
+        List<String> secondaryLines = List.of();
+        if (hasLevelUp) {
+            secondaryDividerLabel = "LEVEL UP";
+            secondaryDividerColor = UiTheme.ACCENT_GOLD;
+            secondaryLines = wrapLines(bodyFm, buildLevelUpConditionText((ChampionDefinition) card), textMaxW);
+        } else if (isUpgrade) {
+            String effectText = buildUpgradeEffectsText((UpgradeDefinition) card);
+            if (!effectText.isBlank()) {
+                secondaryDividerLabel = "EQUIPPED UNIT";
+                secondaryDividerColor = new Color(192, 132, 252);
+                secondaryLines = wrapLines(bodyFm, effectText, textMaxW);
+            }
+        }
+        boolean hasSecondarySection = secondaryDividerLabel != null && !secondaryLines.isEmpty();
+        boolean hasBody = !primaryLines.isEmpty() || hasSecondarySection;
 
         int nameH = nameFm.getHeight() + 4;
         int keywordH = hasKeywords ? Math.max(18, Math.min(24, h / 12)) : 0;
@@ -182,8 +238,8 @@ public class CardViewPanel extends JPanel {
         int totalContentH = nameH + 4;
         if (hasKeywords) totalContentH += keywordH + 5;
         if (hasBody) totalContentH += 8; // Divider Line 1 + padding
-        if (!abilityLines.isEmpty()) totalContentH += abilityLines.size() * lineH + 4;
-        if (hasLevelUp) totalContentH += levelHeaderH + 2 + levelLines.size() * lineH; // "── LEVEL UP ──" + condition lines
+        if (!primaryLines.isEmpty()) totalContentH += primaryLines.size() * lineH + 4;
+        if (hasSecondarySection) totalContentH += sectionHeaderH + 2 + secondaryLines.size() * lineH;
 
         int minTopY = pad + badgeH + 6;
         int contentTopY = Math.max(minTopY, bottomSafeY - totalContentH);
@@ -218,13 +274,14 @@ public class CardViewPanel extends JPanel {
         drawCenteredString(g2, card.getName(), pad + 6, curY, w - pad * 2 - 12, nameH);
         curY += nameH + 4;
 
-        // Keywords row (centered rounded pills)
+        // Keywords row (1 keyword = icon + label pill; >1 keywords = compact icons only!)
+        lastKeywordHitboxes.clear();
         if (hasKeywords) {
             drawKeywordsRow(g2, keywords, pad + 8, curY, w - pad * 2 - 16, keywordH);
             curY += keywordH + 5;
         }
 
-        // Divider Line 1 + Triggers / Actives + optional Divider Line 2 + Level Up
+        // Divider Line 1 + Primary Text + optional Labeled Divider (LEVEL UP / EQUIPPED UNIT) + Secondary Text
         g2.setFont(bodyFont);
         if (hasBody) {
             g2.setColor(new Color(148, 163, 184, 150));
@@ -232,17 +289,18 @@ public class CardViewPanel extends JPanel {
             g2.drawLine(pad + 14, curY, w - pad - 14, curY);
             curY += 6;
 
-            if (!abilityLines.isEmpty()) {
-                curY = drawLinesCentered(g2, abilityLines, textX, curY, textMaxW, bottomSafeY, UiTheme.TEXT_PRIMARY);
+            if (!primaryLines.isEmpty()) {
+                curY = drawLinesCentered(g2, primaryLines, textX, curY, textMaxW, bottomSafeY, UiTheme.TEXT_PRIMARY);
                 curY += 4;
             }
 
-            if (hasLevelUp && curY + levelHeaderH < bottomSafeY) {
-                drawLevelUpDivider(g2, pad + 14, curY, w - pad * 2 - 28, levelHeaderH, levelHeaderFont);
-                curY += levelHeaderH + 2;
+            if (hasSecondarySection && curY + sectionHeaderH < bottomSafeY) {
+                drawLabeledDivider(g2, secondaryDividerLabel, secondaryDividerColor,
+                        pad + 14, curY, w - pad * 2 - 28, sectionHeaderH, sectionHeaderFont);
+                curY += sectionHeaderH + 2;
 
                 g2.setFont(bodyFont);
-                drawLinesCentered(g2, levelLines, textX, curY, textMaxW, bottomSafeY, UiTheme.TEXT_PRIMARY);
+                drawLinesCentered(g2, secondaryLines, textX, curY, textMaxW, bottomSafeY, UiTheme.TEXT_PRIMARY);
             }
         }
 
@@ -263,7 +321,7 @@ public class CardViewPanel extends JPanel {
                 w - pad - badgeW, pad, badgeW, badgeH,
                 badgeBorder, card.getAspects());
 
-        // 7. Bottom-Left (Power) & Bottom-Right (Health) Corner Badges (Units & Champions)
+        // 7. Bottom-Left (Power) & Bottom-Right (Health) Corner Badges (Units, Champions & Equipment!)
         if (card instanceof UnitDefinition unit) {
             int basePower = unit.getPower();
             int baseHealth = unit.getHealth();
@@ -282,6 +340,22 @@ public class CardViewPanel extends JPanel {
             drawCornerBadge(badgeG, w - pad - badgeW, h - pad - badgeH, badgeW + 1, badgeH + 1,
                     w - pad - badgeW, h - pad - badgeH, badgeW, badgeH,
                     new Color(127, 29, 29), badgeBorder, String.valueOf(shownHealth), healthTextColor);
+        } else if (card instanceof UpgradeDefinition upgrade) {
+            int powerBonus = 0;
+            int healthBonus = 0;
+            if (upgrade.getModifiers() != null) {
+                for (CardSpecs.ModifierSpec m : upgrade.getModifiers()) {
+                    if (m == null) continue;
+                    if ("POWER".equalsIgnoreCase(m.stat())) powerBonus += m.value();
+                    if ("HEALTH".equalsIgnoreCase(m.stat())) healthBonus += m.value();
+                }
+            }
+            drawCornerBadge(badgeG, pad - 1, h - pad - badgeH, badgeW + 1, badgeH + 1,
+                    pad, h - pad - badgeH, badgeW, badgeH,
+                    new Color(120, 53, 15), badgeBorder, formatSignedStat(powerBonus), UiTheme.TEXT_PRIMARY);
+            drawCornerBadge(badgeG, w - pad - badgeW, h - pad - badgeH, badgeW + 1, badgeH + 1,
+                    w - pad - badgeW, h - pad - badgeH, badgeW, badgeH,
+                    new Color(127, 29, 29), badgeBorder, formatSignedStat(healthBonus), UiTheme.TEXT_PRIMARY);
         }
         badgeG.dispose();
 
@@ -296,14 +370,7 @@ public class CardViewPanel extends JPanel {
             g2.fill(outerClip);
         }
 
-        // 11. Exhausted overlay (live match only)
-        if (exhausted) {
-            g2.setColor(new Color(15, 23, 42, 120));
-            g2.fill(outerClip);
-            g2.setColor(UiTheme.ACCENT_GOLD);
-            g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(11, w / 14)));
-            drawCenteredString(g2, "EXHAUSTED", pad, h / 2 - 12, w - pad * 2, 24);
-        }
+        // 11. Exhausted styling is handled via grayscale + subtle tilt in paintComponent
     }
 
     // -------------------------------------------------------------------------
@@ -397,36 +464,64 @@ public class CardViewPanel extends JPanel {
 
     private void drawKeywordsRow(Graphics2D g2, Set<String> keywords, int x, int y, int w, int h) {
         List<String> list = new ArrayList<>(keywords);
-        int boxH = Math.max(18, Math.min(26, h));
+        int boxH = Math.max(20, Math.min(28, h));
         int gap = 6;
-        g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(9, boxH / 2)));
+        boolean iconOnly = list.size() > 1;
+
+        if (iconOnly) {
+            // Multiple keywords: render clean icon-only badges (hovering explains each keyword!)
+            int boxW = boxH;
+            int totalW = list.size() * boxW + (list.size() - 1) * gap;
+            int curX = x + Math.max(0, (w - totalW) / 2);
+            int curY = y + (h - boxH) / 2;
+            int iconSize = Math.max(12, boxH - 6);
+
+            for (String kw : list) {
+                RoundRectangle2D badge = new RoundRectangle2D.Float(curX, curY, boxW, boxH, 8, 8);
+                g2.setColor(UiTheme.BG_DARK);
+                g2.fill(badge);
+                g2.setColor(UiTheme.ACCENT_GOLD);
+                g2.setStroke(new BasicStroke(1.2f));
+                g2.draw(badge);
+
+                UiTheme.drawKeywordSymbol(g2, kw, curX + (boxW - iconSize) / 2, curY + (boxH - iconSize) / 2, iconSize);
+                lastKeywordHitboxes.add(new KeywordHitbox(kw, new Rectangle(curX, curY, boxW, boxH)));
+                curX += boxW + gap;
+            }
+            return;
+        }
+
+        // Single keyword: icon + crisp display name pill
+        String kw = list.getFirst();
+        String label = UiTheme.keywordDisplayName(kw).toUpperCase();
+        g2.setFont(new Font("SansSerif", Font.BOLD, Math.max(9, boxH / 2 - 1)));
         FontMetrics fm = g2.getFontMetrics();
-
-        int totalW = 0;
-        int[] widths = new int[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            widths[i] = Math.max(boxH, fm.stringWidth(list.get(i)) + 12);
-            totalW += widths[i] + (i > 0 ? gap : 0);
-        }
-
-        int curX = x + Math.max(0, (w - totalW) / 2);
+        int iconSize = Math.max(12, boxH - 6);
+        int pillW = iconSize + fm.stringWidth(label) + 18;
+        int curX = x + Math.max(0, (w - pillW) / 2);
         int curY = y + (h - boxH) / 2;
-        for (int i = 0; i < list.size(); i++) {
-            RoundRectangle2D pill = new RoundRectangle2D.Float(curX, curY, widths[i], boxH, 8, 8);
-            g2.setColor(UiTheme.BG_DARK);
-            g2.fill(pill);
-            g2.setColor(UiTheme.ACCENT_GOLD);
-            g2.setStroke(new BasicStroke(1.2f));
-            g2.draw(pill);
-            g2.setColor(UiTheme.TEXT_PRIMARY);
-            drawCenteredString(g2, list.get(i), curX, curY, widths[i], boxH);
-            curX += widths[i] + gap;
-        }
+
+        RoundRectangle2D pill = new RoundRectangle2D.Float(curX, curY, pillW, boxH, 8, 8);
+        g2.setColor(UiTheme.BG_DARK);
+        g2.fill(pill);
+        g2.setColor(UiTheme.ACCENT_GOLD);
+        g2.setStroke(new BasicStroke(1.2f));
+        g2.draw(pill);
+
+        UiTheme.drawKeywordSymbol(g2, kw, curX + 6, curY + (boxH - iconSize) / 2, iconSize);
+        g2.setColor(UiTheme.TEXT_PRIMARY);
+        int tx = curX + 6 + iconSize + 5;
+        int ty = curY + (boxH - fm.getHeight()) / 2 + fm.getAscent();
+        g2.drawString(label, tx, ty);
+        lastKeywordHitboxes.add(new KeywordHitbox(kw, new Rectangle(curX, curY, pillW, boxH)));
     }
 
     private String buildAbilitiesText() {
         List<String> lines = new ArrayList<>();
         if (card instanceof UnitDefinition unit) {
+            for (CardSpecs.AuraSpec aura : unit.getAuras()) {
+                if (aura.description() != null && !aura.description().isBlank()) lines.add(aura.description());
+            }
             for (TriggerSpec t : unit.getTriggers()) {
                 if (t.description() != null && !t.description().isBlank()) lines.add(t.description());
             }
@@ -434,6 +529,9 @@ public class CardViewPanel extends JPanel {
                 if (a.description() != null && !a.description().isBlank()) lines.add(a.description());
             }
         } else if (card instanceof ArtifactDefinition art) {
+            for (CardSpecs.AuraSpec aura : art.getAuras()) {
+                if (aura.description() != null && !aura.description().isBlank()) lines.add(aura.description());
+            }
             for (TriggerSpec t : art.getTriggers()) {
                 if (t.description() != null && !t.description().isBlank()) lines.add(t.description());
             }
@@ -447,8 +545,50 @@ public class CardViewPanel extends JPanel {
         return card.getText() != null ? card.getText() : "";
     }
 
-    private void drawLevelUpDivider(Graphics2D g2, int x, int y, int w, int h, Font font) {
-        String label = "LEVEL UP";
+    private static String formatSignedStat(int value) {
+        return value >= 0 ? ("+" + value) : String.valueOf(value);
+    }
+
+    private String buildUpgradeAttachText(UpgradeDefinition upgrade) {
+        String filter = upgrade.getTargetFilter() != null ? upgrade.getTargetFilter().trim().toUpperCase() : "";
+        if (filter.contains("OPP_CTRL") || filter.contains("OPP")) {
+            return "Attach to an opposing unit.";
+        }
+        if (filter.contains("ANY") || filter.equals("UNIT")) {
+            return "Attach to any unit.";
+        }
+        return "Attach to a friendly unit.";
+    }
+
+    private String buildUpgradeEffectsText(UpgradeDefinition upgrade) {
+        List<String> lines = new ArrayList<>();
+        if (upgrade.getGrantedTriggers() != null) {
+            for (TriggerSpec t : upgrade.getGrantedTriggers()) {
+                if (t != null && t.description() != null && !t.description().isBlank()) {
+                    lines.add(t.description());
+                }
+            }
+        }
+        if (lines.isEmpty() && upgrade.getText() != null) {
+            // Extract any effect sentences after "Attach to ..." (e.g. "Gets +2|+1." or custom effects)
+            for (String rawLine : upgrade.getText().split("\n")) {
+                String trimmed = rawLine.trim();
+                if (trimmed.isEmpty()) continue;
+                if (trimmed.toLowerCase().startsWith("attach to ")) {
+                    int dot = trimmed.indexOf('.');
+                    if (dot >= 0 && dot + 1 < trimmed.length()) {
+                        String rest = trimmed.substring(dot + 1).trim();
+                        if (!rest.isEmpty()) lines.add(rest);
+                    }
+                } else {
+                    lines.add(trimmed);
+                }
+            }
+        }
+        return String.join("\n", lines);
+    }
+
+    private void drawLabeledDivider(Graphics2D g2, String label, Color color, int x, int y, int w, int h, Font font) {
         g2.setFont(font);
         FontMetrics fm = g2.getFontMetrics();
         int labelW = fm.stringWidth(label);
@@ -456,7 +596,7 @@ public class CardViewPanel extends JPanel {
         int labelX = x + (w - labelW) / 2;
         int gap = 6;
 
-        g2.setColor(UiTheme.ACCENT_GOLD);
+        g2.setColor(color);
         g2.setStroke(new BasicStroke(1.2f));
         if (labelX - gap > x) {
             g2.drawLine(x, centerY, labelX - gap, centerY);
@@ -491,6 +631,21 @@ public class CardViewPanel extends JPanel {
                     && spec.destination() == CardSpecs.Zone.DISCARD) {
                 String what = spec.validCard() != null ? spec.validCard().toLowerCase() + "s" : "cards";
                 condition = spec.threshold() + " " + what + " have died.";
+            } else if ("ATTACK".equals(spec.mode())) {
+                if ("SELF".equalsIgnoreCase(spec.validCard())) {
+                    condition = "I've attacked " + spec.threshold() + (spec.threshold() == 1 ? " time." : " times.");
+                } else {
+                    condition = "Allies have attacked " + spec.threshold() + " times.";
+                }
+            } else if ("PHASE".equals(spec.mode()) && spec.phase() != null) {
+                String nicePhase = spec.phase().replace('_', ' ').toLowerCase();
+                condition = "Survive " + spec.threshold() + " " + nicePhase + "s.";
+            } else if ("BOARD_COUNT".equals(spec.mode())) {
+                String prefix = (spec.levelUpPhase() != null && !spec.levelUpPhase().isBlank())
+                        ? (spec.levelUpPhase().replace('_', ' ') + ": ") : "";
+                String what = (spec.validCard() != null && spec.validCard().contains("OTHER"))
+                        ? "other allies." : "allies.";
+                condition = prefix + "Have " + spec.threshold() + "+ " + what;
             } else {
                 condition = "Reach " + spec.threshold() + " progress.";
             }

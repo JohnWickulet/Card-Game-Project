@@ -20,6 +20,9 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
     private final String myUsername;
     private final String myDeckName;
     private final String myPortraitImage;
+    private final Set<CardSpecs.Aspect> myDeckAspects = new LinkedHashSet<>();
+    private final List<ChampionDefinition> myDeckChampions = new ArrayList<>();
+    private int demoUnitsDied = 0;
     private final List<CardDefinition> myDeck = new ArrayList<>();
     private final List<CardDefinition> myHand = new ArrayList<>();
     private final List<CardDefinition> myDiscard = new ArrayList<>();
@@ -88,9 +91,16 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
 
         // Expand real deck cards & shuffle
         if (chosenDeck != null) {
+            if (chosenDeck.aspects() != null) {
+                myDeckAspects.addAll(chosenDeck.aspects());
+            }
             for (Map.Entry<String, Integer> entry : chosenDeck.cards().entrySet()) {
                 try {
                     CardDefinition def = registry.get(entry.getKey());
+                    if (def.getAspects() != null) myDeckAspects.addAll(def.getAspects());
+                    if (def instanceof ChampionDefinition champ && champ.getLevelUp() != null) {
+                        myDeckChampions.add(champ);
+                    }
                     if (coverImg == null && def instanceof ChampionDefinition && def.getImage() != null) {
                         coverImg = def.getImage();
                     }
@@ -198,7 +208,7 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             }
         }
         Set<String> granted = upgrade.getGrantedKeywords() != null ? upgrade.getGrantedKeywords() : Set.of();
-        mutateUnitOnBoard(target.instanceId(), powerDelta, healthDelta, healthDelta, 0, granted);
+        mutateUnitOnBoard(target.instanceId(), powerDelta, healthDelta, healthDelta, 0, granted, upgrade.getId());
     }
 
     private void applyEventToTarget(EventDefinition event, TabletopPanel.TargetSelection target) {
@@ -222,7 +232,7 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
                     logEntries.add("[R" + roundNumber + "] " + event.getName()
                             + " dealt " + eff.amount() + " damage to " + target.displayName() + ".");
                 } else if (target.instanceId() != null) {
-                    boolean died = mutateUnitOnBoard(target.instanceId(), 0, 0, 0, eff.amount(), Set.of());
+                    boolean died = mutateUnitOnBoard(target.instanceId(), 0, 0, 0, eff.amount(), Set.of(), null);
                     logEntries.add("[R" + roundNumber + "] " + target.displayName() + " took " + eff.amount()
                             + " damage" + (died ? " and was destroyed!" : "."));
                 }
@@ -230,7 +240,7 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
                 int pDelta = "POWER".equalsIgnoreCase(eff.stat()) ? eff.amount() : 0;
                 int hDelta = "HEALTH".equalsIgnoreCase(eff.stat()) ? eff.amount() : 0;
                 Set<String> kw = (pDelta == 0 && hDelta == 0 && eff.stat() != null) ? Set.of(eff.stat()) : Set.of();
-                mutateUnitOnBoard(target.instanceId(), pDelta, hDelta, hDelta, 0, kw);
+                mutateUnitOnBoard(target.instanceId(), pDelta, hDelta, hDelta, 0, kw, null);
                 logEntries.add("[R" + roundNumber + "] " + target.displayName() + " gained +"
                         + eff.amount() + " " + eff.stat() + ".");
             }
@@ -243,13 +253,14 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             int healthDelta,
             int maxHpDelta,
             int damage,
-            Set<String> addKeywords
+            Set<String> addKeywords,
+            String attachUpgradeId
     ) {
-        if (mutateUnitInList(myUnits, myDiscard, instanceId, powerDelta, healthDelta, maxHpDelta, damage, addKeywords)) {
+        if (mutateUnitInList(myUnits, myDiscard, instanceId, powerDelta, healthDelta, maxHpDelta, damage, addKeywords, attachUpgradeId)) {
             return true;
         }
         for (OpponentState opp : opponents) {
-            if (mutateUnitInList(opp.units, null, instanceId, powerDelta, healthDelta, maxHpDelta, damage, addKeywords)) {
+            if (mutateUnitInList(opp.units, null, instanceId, powerDelta, healthDelta, maxHpDelta, damage, addKeywords, attachUpgradeId)) {
                 opp.discardCount++;
                 return true;
             }
@@ -265,7 +276,8 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             int healthDelta,
             int maxHpDelta,
             int damage,
-            Set<String> addKeywords
+            Set<String> addKeywords,
+            String attachUpgradeId
     ) {
         for (int i = 0; i < list.size(); i++) {
             BoardCardView cur = list.get(i);
@@ -278,15 +290,23 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             Set<String> kws = new LinkedHashSet<>(cur.extraKeywords());
             if (addKeywords != null) kws.addAll(addKeywords);
 
+            List<String> upgrades = new ArrayList<>(cur.attachedUpgradeIds());
+            if (attachUpgradeId != null && !attachUpgradeId.isBlank()) {
+                upgrades.add(attachUpgradeId);
+            }
+
             if (newHealth <= 0) {
                 list.remove(i);
                 if (discardPile != null) discardPile.add(cur.card());
+                demoUnitsDied++;
+                checkDemoChampionLevelUps();
                 return true; // unit died
             }
 
             list.set(i, new BoardCardView(
                     cur.instanceId(), cur.card(), newPower, newHealth, newMaxHp,
-                    cur.levelProgress(), cur.exhausted(), kws
+                    cur.levelProgress(), cur.exhausted(), kws,
+                    cur.canAttack(), cur.hasUsableAbility(), cur.leveled(), upgrades
             ));
             return false;
         }
@@ -333,12 +353,51 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
         if (onLeave != null) onLeave.run();
     }
 
+    private void checkDemoChampionLevelUps() {
+        for (int i = 0; i < myUnits.size(); i++) {
+            BoardCardView cur = myUnits.get(i);
+            if (cur.card() instanceof ChampionDefinition champ && !cur.leveled() && champ.getLevelUp() != null) {
+                CardSpecs.LevelUpSpec spec = champ.getLevelUp();
+                if (demoUnitsDied >= spec.threshold() && spec.leveledFormId() != null) {
+                    try {
+                        ChampionDefinition leveled = (ChampionDefinition) registry.get(spec.leveledFormId());
+                        int pDelta = leveled.getPower() - champ.getPower();
+                        int hDelta = leveled.getHealth() - champ.getHealth();
+                        myUnits.set(i, new BoardCardView(
+                                cur.instanceId(), leveled,
+                                (cur.livePower() != null ? cur.livePower() : champ.getPower()) + pDelta,
+                                (cur.liveHealth() != null ? cur.liveHealth() : champ.getHealth()) + hDelta,
+                                (cur.maxHealth() != null ? cur.maxHealth() : champ.getHealth()) + hDelta,
+                                spec.threshold(), cur.exhausted(), cur.extraKeywords(),
+                                cur.canAttack(), !leveled.getActivatedAbilities().isEmpty(), true
+                        ));
+                        logEntries.add("[LEVEL UP] " + champ.getName() + " leveled up into " + leveled.getName() + "!");
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
     private void emitUpdate() {
+        List<PlayerBoardView.ChampionProgressView> champProgress = new ArrayList<>();
+        for (ChampionDefinition base : myDeckChampions) {
+            CardSpecs.LevelUpSpec spec = base.getLevelUp();
+            int threshold = spec != null ? spec.threshold() : 0;
+            String leveledId = spec != null ? spec.leveledFormId() : null;
+            boolean leveled = myUnits.stream().anyMatch(u ->
+                    u.leveled() && leveledId != null && leveledId.equals(u.card().getId()));
+            int prog = Math.min(threshold, demoUnitsDied);
+            champProgress.add(new PlayerBoardView.ChampionProgressView(
+                    base.getId(), (leveled && leveledId != null) ? leveledId : base.getId(),
+                    prog, threshold, leveled
+            ));
+        }
+
         PlayerBoardView selfView = new PlayerBoardView(
                 myUsername, myHp, 40, myCurRes, myTotalRes,
                 myHand.size(), myDeck.size(), myDiscard.size(),
                 myHp <= 0, myArtifacts, myUnits, myDiscard, myExile,
-                myPortraitImage, myDeckName, false
+                myPortraitImage, myDeckName, false, myDeckAspects, champProgress
         );
 
         List<PlayerBoardView> oppViews = new ArrayList<>();
@@ -351,9 +410,23 @@ public class LocalDemoMatch implements TabletopPanel.MatchActionListener {
             ));
         }
 
+        // Check if match ended (player or all opponents defeated)
+        String winner = null;
+        boolean anyOppAlive = opponents.stream().anyMatch(o -> o.hp > 0);
+        if (myHp <= 0 && !anyOppAlive) {
+            phase = "END";
+            winner = "DRAW";
+        } else if (myHp <= 0) {
+            phase = "END";
+            winner = opponents.stream().filter(o -> o.hp > 0).map(o -> o.name).findFirst().orElse("Opponent");
+        } else if (!opponents.isEmpty() && !anyOppAlive) {
+            phase = "END";
+            winner = myUsername;
+        }
+
         onUpdate.accept(new MatchView(
                 roundNumber, phase, actingPlayer, initiativeHolder,
-                selfView, oppViews, myHand, logEntries
+                selfView, oppViews, myHand, logEntries, winner
         ));
     }
 }

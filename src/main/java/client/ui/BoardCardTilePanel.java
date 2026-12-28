@@ -1,5 +1,6 @@
 package client.ui;
 
+import Model.ArtifactDefinition;
 import Model.CardDefinition;
 import Model.CardSpecs.CardType;
 import Model.ChampionDefinition;
@@ -127,13 +128,42 @@ public class BoardCardTilePanel extends JPanel {
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        if (boardCard.exhausted()) {
+            // Render at 2x HiDPI, desaturate to gray, and draw slightly tilted (no "EXHAUSTED" text!)
+            int scale = 2;
+            BufferedImage buf = new BufferedImage(w * scale, h * scale, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D cg = buf.createGraphics();
+            cg.scale(scale, scale);
+            paintTileContent(cg, w, h);
+            cg.dispose();
+            desaturatePartial(buf, 0.82);
+
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            g2.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.88f));
+            g2.translate(w / 2.0, h / 2.0);
+            g2.rotate(Math.toRadians(7.5));
+            g2.scale(0.93, 0.93);
+            g2.translate(-w / 2.0, -h / 2.0);
+            g2.drawImage(buf, 0, 0, w, h, null);
+            g2.dispose();
+            return;
+        }
+
         Graphics2D g2 = (Graphics2D) g.create();
+        paintTileContent(g2, w, h);
+        g2.dispose();
+    }
+
+    private void paintTileContent(Graphics2D g2, int w, int h) {
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
         g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
-
-        int w = getWidth();
-        int h = getHeight();
 
         // Apply smooth ease-out slam transform & fade while entering play
         double flashAlpha = 0.0;
@@ -247,7 +277,7 @@ public class BoardCardTilePanel extends JPanel {
             g2.drawLine(padX + 3, ridgeY, padX + frameW - 3, ridgeY);
         }
 
-        // Hover / targeting / outer border highlight
+        // Hover / targeting / ready-to-act / outer border highlight
         if (targetState == TargetState.SELECTED_TARGET) {
             g2.setColor(new Color(250, 204, 21));
             g2.setStroke(new BasicStroke(2.8f));
@@ -256,20 +286,17 @@ public class BoardCardTilePanel extends JPanel {
             g2.setColor(hovered ? new Color(165, 243, 252) : new Color(56, 189, 248));
             g2.setStroke(new BasicStroke(hovered ? 2.6f : 2.0f));
             g2.draw(outer);
+        } else if (!opponentSide && !boardCard.exhausted() && (boardCard.canAttack() || boardCard.hasUsableAbility())) {
+            g2.setColor(hovered ? new Color(165, 243, 252) : new Color(56, 189, 248, 210));
+            g2.setStroke(new BasicStroke(hovered ? 2.5f : 1.9f));
+            g2.draw(outer);
         } else {
             g2.setColor(hovered ? Color.WHITE : frameAccent);
             g2.setStroke(new BasicStroke(hovered ? 2.2f : 1.4f));
             g2.draw(outer);
         }
 
-        // 4. Exhausted dim overlay
-        if (boardCard.exhausted()) {
-            g2.setColor(new Color(10, 15, 28, 135));
-            g2.fill(artClip);
-            g2.setFont(new Font("SansSerif", Font.BOLD, 10));
-            g2.setColor(UiTheme.ACCENT_GOLD);
-            drawCenteredString(g2, "EXHAUSTED", artX, artY + artH / 2 - 8, artW, 16);
-        }
+        // 4. (Exhausted styling is handled by grayed-out + slight tilt in paintComponent)
 
         // 5. Paired Power | Health badges seated cleanly inside the dedicated stats band
         if (card instanceof UnitDefinition unit) {
@@ -295,6 +322,22 @@ public class BoardCardTilePanel extends JPanel {
             drawStatBox(g2, pairX, statY, statW, statH, new Color(180, 95, 16), String.valueOf(shownPower), powerColor);
             drawStatBox(g2, pairX + statW + pairGap, statY, statW, statH, new Color(165, 29, 36), String.valueOf(shownHealth), healthColor);
 
+            // 5b. Equipment icon (left of stats band) & Aura sunburst icon (right of stats band)
+            int badgeSize = Math.max(16, Math.min(20, statsBandH - 5));
+            int badgeY = bandY + (statsBandH - badgeSize) / 2;
+            int equippedCount = boardCard.attachedUpgradeIds().size();
+            if (equippedCount > 0) {
+                int eqX = padX + Math.max(4, (pairX - padX - badgeSize) / 2);
+                drawEquipmentBadge(g2, eqX, badgeY, badgeSize, equippedCount);
+            }
+            boolean hasAura = !unit.getAuras().isEmpty();
+            if (hasAura) {
+                int rightStart = pairX + pairW;
+                int rightAvail = (padX + frameW) - rightStart;
+                int auX = rightStart + Math.max(2, (rightAvail - badgeSize) / 2);
+                drawAuraBadge(g2, auX, badgeY, badgeSize);
+            }
+
             // 6. Keyword Symbols tray along the opposite outer rim (away from stats)
             Set<String> keywords = new LinkedHashSet<>();
             if (unit.getKeywords() != null) keywords.addAll(unit.getKeywords());
@@ -303,6 +346,9 @@ public class BoardCardTilePanel extends JPanel {
                 int kwY = opponentSide ? (padY - 5) : (padY + frameH - 16);
                 drawKeywordSymbolsTray(g2, keywords, w / 2, kwY);
             }
+        } else if (card instanceof ArtifactDefinition art && !art.getAuras().isEmpty()) {
+            // Artifacts with a continuous board aura also display the golden Aura badge!
+            drawAuraBadge(g2, padX + frameW - 24, padY + 6, 18);
         }
 
         // 7. Landing impact sheen when freshly played onto the board
@@ -316,8 +362,27 @@ public class BoardCardTilePanel extends JPanel {
             g2.setColor(glow);
             g2.fill(outer);
         }
+    }
 
-        g2.dispose();
+    private static void desaturatePartial(BufferedImage img, double amount) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int[] pixels = img.getRGB(0, 0, w, h, null, 0, w);
+        double keep = 1.0 - amount;
+        for (int i = 0; i < pixels.length; i++) {
+            int argb = pixels[i];
+            int a = (argb >>> 24) & 0xFF;
+            if (a == 0) continue;
+            int r = (argb >>> 16) & 0xFF;
+            int g = (argb >>> 8) & 0xFF;
+            int b = argb & 0xFF;
+            double lum = (0.299 * r + 0.587 * g + 0.114 * b) * 0.85;
+            int nr = Math.min(255, Math.max(0, (int) Math.round(r * keep + lum * amount)));
+            int ng = Math.min(255, Math.max(0, (int) Math.round(g * keep + lum * amount)));
+            int nb = Math.min(255, Math.max(0, (int) Math.round(b * keep + lum * amount)));
+            pixels[i] = (a << 24) | (nr << 16) | (ng << 8) | nb;
+        }
+        img.setRGB(0, 0, w, h, pixels, 0, w);
     }
 
     private Paint buildStatsBandPaint(int x, int y, int w, int h) {
@@ -393,110 +458,66 @@ public class BoardCardTilePanel extends JPanel {
         }
     }
 
-    /**
-     * Draws a compact geometric icon for each keyword (Shield for GUARD, Bolt for HASTE/QUICK, etc.).
-     */
     private static void drawKeywordSymbol(Graphics2D g2, String keyword, int x, int y, int s) {
-        String key = keyword.trim().toUpperCase();
+        UiTheme.drawKeywordSymbol(g2, keyword, x, y, s);
+    }
+
+    /**
+     * Draws a gleaming steel/cyan Equipment sword medallion for units with attached upgrades.
+     */
+    private static void drawEquipmentBadge(Graphics2D g2, int x, int y, int s, int count) {
+        g2.setColor(new Color(14, 20, 34, 235));
+        g2.fillOval(x, y, s, s);
+        g2.setColor(new Color(125, 211, 252));
+        g2.setStroke(new BasicStroke(1.3f));
+        g2.drawOval(x, y, s, s);
+
         int cx = x + s / 2;
         int cy = y + s / 2;
-        int r = s / 2 - 2;
+        int r = Math.max(4, s / 2 - 4);
+        // Diagonal sword blade + crossguard
+        g2.setColor(new Color(226, 232, 240));
+        g2.setStroke(new BasicStroke(1.9f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.drawLine(cx - r + 1, cy + r - 1, cx + r - 1, cy - r + 1);
+        g2.setColor(new Color(250, 204, 21));
+        g2.setStroke(new BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g2.drawLine(cx - r, cy + 1, cx - 1, cy + r);
 
-        switch (key) {
-            case "GUARD", "SENTINEL", "TAUNT", "BARRIER" -> {
-                // Shield crest
-                g2.setColor(new Color(226, 232, 240));
-                Polygon shield = new Polygon(
-                        new int[]{cx - r, cx + r, cx + r, cx, cx - r},
-                        new int[]{cy - r + 1, cy - r + 1, cy + 1, cy + r + 1, cy + 1},
-                        5
-                );
-                g2.fillPolygon(shield);
-            }
-            case "HASTE", "QUICK_ATTACK", "RUSH" -> {
-                // Lightning bolt
-                g2.setColor(new Color(56, 189, 248));
-                Polygon bolt = new Polygon(
-                        new int[]{cx + 1, cx - r + 1, cx, cx - 2, cx + r - 1, cx},
-                        new int[]{cy - r, cy + 1, cy + 1, cy + r, cy - 1, cy - 1},
-                        6
-                );
-                g2.fillPolygon(bolt);
-            }
-            case "OVERWHELM", "TRAMPLE" -> {
-                // Bold orange impact diamond
-                g2.setColor(new Color(249, 115, 22));
-                Polygon axe = new Polygon(
-                        new int[]{cx, cx + r, cx, cx - r},
-                        new int[]{cy - r, cy, cy + r, cy},
-                        4
-                );
-                g2.fillPolygon(axe);
-            }
-            case "LIFELINK", "REGENERATION", "LIFESTEAL" -> {
-                // Emerald heal cross
-                g2.setColor(new Color(74, 222, 128));
-                g2.fillRect(cx - 2, cy - r, 4, r * 2);
-                g2.fillRect(cx - r, cy - 2, r * 2, 4);
-            }
-            case "DEATHTOUCH" -> {
-                // Venomous purple-green skull/droplet
-                g2.setColor(new Color(192, 132, 252));
-                g2.fillOval(cx - r + 1, cy - r + 2, (r - 1) * 2, (r - 1) * 2);
-                g2.setColor(new Color(15, 23, 42));
-                g2.fillOval(cx - 3, cy - 1, 2, 2);
-                g2.fillOval(cx + 1, cy - 1, 2, 2);
-            }
-            case "FIRST_STRIKE" -> {
-                // Single crisp golden chevron/spear
-                g2.setColor(new Color(250, 204, 21));
-                Polygon spear = new Polygon(
-                        new int[]{cx + r, cx - r + 1, cx - 2, cx - r + 1},
-                        new int[]{cy, cy - r + 1, cy, cy + r - 1},
-                        4
-                );
-                g2.fillPolygon(spear);
-            }
-            case "DOUBLE_STRIKE" -> {
-                // Twin golden chevrons
-                g2.setColor(new Color(250, 204, 21));
-                g2.setStroke(new BasicStroke(2f));
-                g2.drawPolyline(new int[]{cx - r, cx - 1, cx - r}, new int[]{cy - r + 2, cy, cy + r - 2}, 3);
-                g2.drawPolyline(new int[]{cx, cx + r, cx}, new int[]{cy - r + 2, cy, cy + r - 2}, 3);
-            }
-            case "FLYING" -> {
-                // Sky-blue wings
-                g2.setColor(new Color(125, 211, 252));
-                Polygon wings = new Polygon(
-                        new int[]{cx - r, cx - 2, cx, cx + 2, cx + r, cx + 2, cx, cx - 2},
-                        new int[]{cy - r + 2, cy - 1, cy - 3, cy - 1, cy - r + 2, cy + r - 2, cy + 1, cy + r - 2},
-                        8
-                );
-                g2.fillPolygon(wings);
-            }
-            case "REACH" -> {
-                // Upward bow/arrow arc
-                g2.setColor(new Color(163, 230, 53));
-                g2.setStroke(new BasicStroke(1.8f));
-                g2.drawLine(cx, cy + r, cx, cy - r);
-                g2.drawPolyline(new int[]{cx - r + 2, cx, cx + r - 2}, new int[]{cy - 1, cy - r, cy - 1}, 3);
-            }
-            case "SABOTEUR" -> {
-                // Crimson dagger / stealth slash
-                g2.setColor(new Color(248, 113, 113));
-                g2.setStroke(new BasicStroke(2.2f));
-                g2.drawLine(cx - r + 1, cy + r - 1, cx + r - 1, cy - r + 1);
-                g2.drawLine(cx - 2, cy - 2, cx + 2, cy + 2);
-            }
-            default -> {
-                // Fallback: golden badge with keyword's first letter
-                g2.setColor(UiTheme.ACCENT_GOLD);
-                g2.fillOval(x + 1, y + 1, s - 2, s - 2);
-                g2.setColor(Color.BLACK);
-                g2.setFont(new Font("SansSerif", Font.BOLD, 10));
-                drawCenteredString(g2, key.substring(0, 1), x, y, s, s);
-            }
+        if (count > 1) {
+            g2.setFont(new Font("SansSerif", Font.BOLD, 9));
+            g2.setColor(new Color(253, 224, 71));
+            g2.drawString(String.valueOf(count), x + s - 4, y + s);
         }
+    }
+
+    /**
+     * Draws a radiant golden Aura sunburst medallion for units/artifacts emitting a continuous aura.
+     */
+    private static void drawAuraBadge(Graphics2D g2, int x, int y, int s) {
+        g2.setColor(new Color(26, 20, 12, 235));
+        g2.fillOval(x, y, s, s);
+        g2.setColor(new Color(250, 204, 21));
+        g2.setStroke(new BasicStroke(1.3f));
+        g2.drawOval(x, y, s, s);
+
+        int cx = x + s / 2;
+        int cy = y + s / 2;
+        int rOuter = Math.max(4, s / 2 - 3);
+        int rInner = Math.max(2, rOuter / 2);
+
+        // 8-point golden sunburst rays + bright core
+        g2.setColor(new Color(253, 224, 71));
+        g2.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        for (int i = 0; i < 8; i++) {
+            double ang = i * Math.PI / 4.0;
+            int x1 = cx + (int) Math.round(Math.cos(ang) * rInner);
+            int y1 = cy + (int) Math.round(Math.sin(ang) * rInner);
+            int x2 = cx + (int) Math.round(Math.cos(ang) * rOuter);
+            int y2 = cy + (int) Math.round(Math.sin(ang) * rOuter);
+            g2.drawLine(x1, y1, x2, y2);
+        }
+        g2.setColor(new Color(254, 249, 195));
+        g2.fillOval(cx - 2, cy - 2, 4, 4);
     }
 
     private String buildTooltip() {
@@ -505,7 +526,19 @@ public class BoardCardTilePanel extends JPanel {
         if (c instanceof UnitDefinition u && !u.getKeywords().isEmpty()) {
             sb.append(" • ").append(String.join(", ", u.getKeywords()));
         }
-        sb.append(" (Right-click to inspect)");
+        if (c instanceof UnitDefinition u && !u.getAuras().isEmpty()) {
+            sb.append(" • Aura");
+        } else if (c instanceof ArtifactDefinition a && !a.getAuras().isEmpty()) {
+            sb.append(" • Aura");
+        }
+        if (!boardCard.attachedUpgradeIds().isEmpty()) {
+            sb.append(" • Equipped (").append(boardCard.attachedUpgradeIds().size()).append(")");
+        }
+        if (!opponentSide && !boardCard.exhausted() && (boardCard.canAttack() || boardCard.hasUsableAbility())) {
+            sb.append(" (Left-click to act • Right-click to inspect)");
+        } else {
+            sb.append(" (Right-click to inspect)");
+        }
         return sb.toString();
     }
 

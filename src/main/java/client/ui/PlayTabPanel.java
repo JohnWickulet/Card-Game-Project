@@ -18,8 +18,13 @@ public class PlayTabPanel extends JPanel {
 
     private enum PlayMode { UNRANKED, RANKED, BOTS, PRIVATE_LOBBY }
 
+    public interface NetworkMatchLauncher {
+        void launchNetworkMatch(String host, int port, DeckData deck);
+    }
+
     private final GameClientBackend backend;
     private final BiConsumer<DeckData, List<String>> onLaunchMatch;
+    private final NetworkMatchLauncher onLaunchNetworkMatch;
     private PlayMode selectedMode = PlayMode.UNRANKED;
 
     private final Map<PlayMode, JButton> modeButtons = new LinkedHashMap<>();
@@ -29,6 +34,9 @@ public class PlayTabPanel extends JPanel {
     private JComboBox<DeckOption> unrankedDeckBox;
     private JComboBox<DeckOption> rankedDeckBox;
     private JComboBox<DeckOption> botDeckBox;
+    private JComboBox<DeckOption> serverDeckBox;
+    private JTextField serverHostField;
+    private JTextField serverPortField;
     private ButtonGroup botDifficultyGroup;
     private JPanel lobbiesListPanel;
 
@@ -38,8 +46,17 @@ public class PlayTabPanel extends JPanel {
     }
 
     public PlayTabPanel(GameClientBackend backend, BiConsumer<DeckData, List<String>> onLaunchMatch) {
+        this(backend, onLaunchMatch, null);
+    }
+
+    public PlayTabPanel(
+            GameClientBackend backend,
+            BiConsumer<DeckData, List<String>> onLaunchMatch,
+            NetworkMatchLauncher onLaunchNetworkMatch
+    ) {
         this.backend = backend;
         this.onLaunchMatch = onLaunchMatch;
+        this.onLaunchNetworkMatch = onLaunchNetworkMatch;
 
         setLayout(new BorderLayout(0, 16));
         setBackground(UiTheme.BG_DARK);
@@ -95,6 +112,7 @@ public class PlayTabPanel extends JPanel {
         unrankedDeckBox = new JComboBox<>();
         rankedDeckBox = new JComboBox<>();
         botDeckBox = new JComboBox<>();
+        serverDeckBox = new JComboBox<>();
 
         detailContainer.add(buildMatchmakingCard("UNRANKED QUEUE",
                         "Play a casual match with no ELO on the line.", unrankedDeckBox, "Find Unranked Match"),
@@ -216,19 +234,77 @@ public class PlayTabPanel extends JPanel {
 
     private JPanel buildPrivateLobbyCard() {
         JPanel card = styledCardPanel();
-        card.setLayout(new BorderLayout(0, 12));
+        card.setLayout(new BorderLayout(0, 14));
+
+        // Top: Direct Live Match Server (EchoServer) Connection Box
+        JPanel connectBox = new JPanel(new BorderLayout(0, 10));
+        connectBox.setBackground(UiTheme.BG_DARK);
+        connectBox.setBorder(new CompoundBorder(
+                new LineBorder(UiTheme.ACCENT_GOLD, 1, true),
+                new EmptyBorder(12, 14, 12, 14)
+        ));
+
+        JLabel connectTitle = new JLabel("CONNECT TO LIVE MATCH SERVER  (EchoServer)");
+        connectTitle.setFont(UiTheme.FONT_BOLD);
+        connectTitle.setForeground(UiTheme.ACCENT_GOLD);
+        connectBox.add(connectTitle, BorderLayout.NORTH);
+
+        JPanel fieldsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 4));
+        fieldsRow.setOpaque(false);
+
+        serverHostField = new JTextField("localhost", 13);
+        serverPortField = new JTextField("5555", 5);
+        serverDeckBox.setPreferredSize(new Dimension(260, 30));
+
+        JButton connectBtn = UiTheme.styledButton("Connect & Ready", UiTheme.ACCENT_GREEN);
+        connectBtn.addActionListener(e -> {
+            DeckOption chosen = (DeckOption) serverDeckBox.getSelectedItem();
+            if (chosen == null) {
+                JOptionPane.showMessageDialog(this, "Save a deck in the Decks tab first!",
+                        "No Deck Selected", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            String host = serverHostField.getText().trim();
+            if (host.isEmpty()) host = "localhost";
+            int port;
+            try {
+                port = Integer.parseInt(serverPortField.getText().trim());
+            } catch (NumberFormatException ex) {
+                JOptionPane.showMessageDialog(this, "Port must be a valid number (default 5555).",
+                        "Invalid Port", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            if (onLaunchNetworkMatch != null) {
+                onLaunchNetworkMatch.launchNetworkMatch(host, port, chosen.deck());
+            }
+        });
+
+        fieldsRow.add(label("Host:"));
+        fieldsRow.add(serverHostField);
+        fieldsRow.add(label("Port:"));
+        fieldsRow.add(serverPortField);
+        fieldsRow.add(label("Deck:"));
+        fieldsRow.add(serverDeckBox);
+        fieldsRow.add(connectBtn);
+        connectBox.add(fieldsRow, BorderLayout.CENTER);
+
+        card.add(connectBox, BorderLayout.NORTH);
+
+        // Bottom: Open Private Lobbies Browser
+        JPanel lobbiesWrapper = new JPanel(new BorderLayout(0, 10));
+        lobbiesWrapper.setOpaque(false);
 
         JPanel top = new JPanel(new BorderLayout());
         top.setOpaque(false);
         JLabel h = new JLabel("PRIVATE LOBBIES");
         h.setFont(UiTheme.FONT_TITLE);
-        h.setForeground(UiTheme.ACCENT_GOLD);
+        h.setForeground(UiTheme.TEXT_PRIMARY);
 
-        JButton createBtn = UiTheme.styledButton("+ Create Lobby", UiTheme.ACCENT_GREEN);
+        JButton createBtn = UiTheme.styledButton("+ Create Lobby", UiTheme.ACCENT_BLUE);
         createBtn.addActionListener(e -> handleCreateLobby());
         top.add(h, BorderLayout.WEST);
         top.add(createBtn, BorderLayout.EAST);
-        card.add(top, BorderLayout.NORTH);
+        lobbiesWrapper.add(top, BorderLayout.NORTH);
 
         lobbiesListPanel = new JPanel();
         lobbiesListPanel.setLayout(new BoxLayout(lobbiesListPanel, BoxLayout.Y_AXIS));
@@ -237,7 +313,9 @@ public class PlayTabPanel extends JPanel {
 
         JScrollPane scroll = new JScrollPane(lobbiesListPanel);
         scroll.setBorder(new LineBorder(UiTheme.BORDER_SUBTLE, 1));
-        card.add(scroll, BorderLayout.CENTER);
+        lobbiesWrapper.add(scroll, BorderLayout.CENTER);
+
+        card.add(lobbiesWrapper, BorderLayout.CENTER);
         return card;
     }
 
@@ -257,6 +335,7 @@ public class PlayTabPanel extends JPanel {
         populateDeckBox(unrankedDeckBox, decks);
         populateDeckBox(rankedDeckBox, decks);
         populateDeckBox(botDeckBox, decks);
+        populateDeckBox(serverDeckBox, decks);
         refreshLobbies();
     }
 

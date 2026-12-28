@@ -6,7 +6,7 @@
   "aspects": ["GREEN"],
   "collectible": true,
   "image": "images/iron_shield.png",
-  "text": "Target friendly unit gets +3 Health until end of round.",
+  "text": "Target friendly unit gets +0|+3 until end of round.",
   "targetFilter": "UNIT.YOU_CTRL",
   "effects": [
     {

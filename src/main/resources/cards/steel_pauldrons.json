@@ -6,7 +6,7 @@
   "aspects": ["BLUE"],
   "collectible": true,
   "image": "images/steel_pauldrons.png",
-  "text": "Attach to a friendly unit. Attached unit gets +2 Power and +1 Health.",
+  "text": "Attach to a friendly unit.",
   "targetFilter": "UNIT.YOU_CTRL",
   "modifiers": [
     {

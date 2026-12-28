@@ -6,7 +6,7 @@
   "aspects": ["WHITE"],
   "collectible": true,
   "image": "images/golden_shield.png",
-  "text": "Attach to a friendly unit. Attached unit gets +4 Health and Guard.",
+  "text": "Attach to a friendly unit.",
   "targetFilter": "UNIT.YOU_CTRL",
   "modifiers": [
     {

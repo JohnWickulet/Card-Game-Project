@@ -11,8 +11,9 @@ import java.util.List;
 import static Model.CardSpecs.Zone.BOARD;
 
 public final class CombatResolver {
-    // Flip these if you want MTG-style untapped-only Guard
+    // Flip this if you want MTG-style untapped-only Guard.
     private static final boolean TAPPED_GUARD_BLOCKS = true;
+    private static final int PLAYER_MAX_HP = 40;
 
     public record CombatResult(
             boolean executed,
@@ -165,11 +166,12 @@ public final class CombatResolver {
             return 0;
         }
         PlayerInstance owner = source.getOwner();
-        if (owner == null) {
+        if (owner == null || owner.hp >= PLAYER_MAX_HP) {
             return 0;
         }
-        owner.hp += damageDealt;
-        return damageDealt;
+        int before = owner.hp;
+        owner.hp = Math.min(owner.hp + damageDealt, PLAYER_MAX_HP);
+        return owner.hp - before;
     }
 
     private static final class DamageTotals {

@@ -62,6 +62,16 @@ public class PlayerInstance {
         if (count < 0) {
             throw new IllegalArgumentException("Resource cost cannot be negative: " + count);
         }
+        int untapped = 0;
+        for (ResourceInstance resource : resources) {
+            if (!resource.isTapped) {
+                untapped++;
+            }
+        }
+        if (untapped < count) {
+            throw new IllegalStateException(
+                    "Not enough untapped resources to pay " + count + " (short by " + (count - untapped) + ")");
+        }
         int remaining = count;
         for (ResourceInstance resource : resources) {
             if (remaining == 0) {
@@ -70,11 +80,8 @@ public class PlayerInstance {
             if (!resource.isTapped) {
                 resource.tap();
                 remaining--;
+                curResources--;
             }
-        }
-        if (remaining > 0) {
-            throw new IllegalStateException(
-                    "Not enough untapped resources to pay " + count + " (short by " + remaining + ")");
         }
     }
 

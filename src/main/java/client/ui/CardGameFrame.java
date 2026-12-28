@@ -5,6 +5,7 @@ import client.api.DeckData;
 import client.api.DirectDbGameBackend;
 import client.api.GameClientBackend;
 import client.api.LocalDemoMatch;
+import client.api.OcsfMatchSession;
 import client.api.PlayerProfile;
 import common.DeckValidator;
 import server.db.DatabaseManager;
@@ -83,7 +84,8 @@ public class CardGameFrame extends JFrame {
                 registry,
                 this::showDeckbuilder,           // clicking a deck card edits it!
                 () -> showDeckbuilder(null),     // clicking "+ New Deck" opens empty builder
-                this::startDemoMatch,            // Play tab launches TabletopPanel!
+                this::startDemoMatch,            // VS Bots / Sandbox launches local TabletopPanel
+                this::startNetworkMatch,         // Private Lobby connects to live EchoServer!
                 this::logout
         );
         menu.showTab(initialTab);
@@ -116,6 +118,45 @@ public class CardGameFrame extends JFrame {
         tabletopHolder.revalidate();
         tabletopHolder.repaint();
         showScreen(SCREEN_TABLETOP);
+    }
+
+    public void startNetworkMatch(String host, int port, DeckData deck) {
+        String myName = backend.getCurrentPlayer().map(PlayerProfile::username).orElse("PlayerOne");
+        tabletopHolder.removeAll();
+
+        final TabletopPanel[] panelRef = new TabletopPanel[1];
+        OcsfMatchSession session = new OcsfMatchSession(
+                host,
+                port,
+                myName,
+                deck,
+                registry,
+                view -> {
+                    if (panelRef[0] != null) panelRef[0].updateView(view);
+                },
+                prompt -> {
+                    if (panelRef[0] != null) panelRef[0].showServerPrompt(prompt);
+                },
+                () -> showMainMenu(MainMenuPanel.TAB_PLAY)
+        );
+        TabletopPanel panel = new TabletopPanel(registry, session);
+        panelRef[0] = panel;
+
+        try {
+            session.connectAndJoin();
+            tabletopHolder.add(panel, BorderLayout.CENTER);
+            tabletopHolder.revalidate();
+            tabletopHolder.repaint();
+            showScreen(SCREEN_TABLETOP);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Could not connect to EchoServer at " + host + ":" + port + "\n" + ex.getMessage()
+                            + "\n\nMake sure EchoServer is running first!",
+                    "Connection Failed",
+                    JOptionPane.ERROR_MESSAGE
+            );
+        }
     }
 
     public void showDeckbuilder(DeckData deckToEdit) {
@@ -152,8 +193,7 @@ public class CardGameFrame extends JFrame {
                 CardRegistry registry = new CardRegistry();
                 registry.loadFromDirectory(Path.of("src/main/resources/cards"));
 
-                // Use 12 while testing with the 10 starter cards; switch to `new DeckValidator(registry)` later
-                DeckValidator validator = new DeckValidator(registry, 12, 3, 2);
+                DeckValidator validator = new DeckValidator(registry, 50, 3, 2);
 
                 DatabaseManager db = DatabaseManager.initializeAndMigrate();
                 GameClientBackend backend = new DirectDbGameBackend(db, validator);

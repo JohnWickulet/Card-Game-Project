@@ -4,6 +4,8 @@ import DataPermanence.DeckCardConnectionDAO;
 import Model.*;
 import Model.CardSpecs.*;
 import common.DeckValidator;
+import common.MatchProtocol;
+import common.MatchProtocol.*;
 import common.ValidationResult;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -99,11 +101,19 @@ public class MatchManager implements Runnable {
 
     // Global (non-boardOnly) champion progress: player -> base champion id -> count
     private final Map<PlayerInstance, Map<String, Integer>> globalChampionProgress = new IdentityHashMap<>();
+    // Stable per-match numeric IDs for every live CardInstance (used by GUI #STATE / #PROMPT snapshots)
+    private final Map<CardInstance, Integer> instanceIds = new IdentityHashMap<>();
+    private int nextInstanceId = 1;
+    private String matchWinner = null;
 
     private static final int MAX_TRIGGER_RESOLUTIONS = 200;
     private static final boolean TURN_TRIGGERS_WATCH_ALL_BOARDS = false;
 
     private record QueuedTrigger(TriggerSpec spec, CardInstance origin, PlayerInstance owner) {}
+
+    private record AuraKey(PermanentInstance source, CardDefinition sourceDef, int auraIndex, UnitInstance target) {}
+
+    private final Map<AuraKey, List<Modifier>> activeAuras = new LinkedHashMap<>();
 
     private record PendingZoneTransition(
             CardInstance instance,
@@ -368,6 +378,9 @@ public class MatchManager implements Runnable {
         roundNumber = 0;
         roundStartPending = false;
         passedSinceLastAction.clear();
+        instanceIds.clear();
+        nextInstanceId = 1;
+        matchWinner = null;
     }
 
     private void resetState() {
@@ -664,6 +677,7 @@ public class MatchManager implements Runnable {
             return;
         }
         startProgress.clear();
+        broadcastStateSnapshots();
         for (PlayerInstance player : players) {
             startProgress.put(normalizeUsername(player.username), new StartProgress());
             promptMulligan(player);
@@ -711,6 +725,7 @@ public class MatchManager implements Runnable {
             transport.sendToAll("START: " + player.username + " kept their opening hand.");
         }
 
+        broadcastStateSnapshots();
         promptOpeningResources(player);
     }
 
@@ -767,12 +782,14 @@ public class MatchManager implements Runnable {
         }
 
         progress.step = OpeningStep.DONE;
+        clearPrompt(player.username);
 
         if (allPlayersFinishedStart()) {
             state = ACTION;
             enterAction();
         } else {
             transport.sendToAll("START: " + player.username + " finished resourcing. Waiting for opponent.");
+            broadcastStateSnapshots();
         }
     }
 
@@ -782,6 +799,15 @@ public class MatchManager implements Runnable {
                 + "\nWould you like to mulligan (once) to redraw all " + STARTING_HAND_SIZE + " cards?"
                 + "\nReply with '#mulligan' or '#keep'.";
         transport.sendToPlayer(player.username, msg);
+        sendPrompt(player.username, new MatchPromptSnapshot(
+                "MULLIGAN",
+                "Keep your opening hand or mulligan once to redraw " + STARTING_HAND_SIZE + " cards?",
+                1, 1, false,
+                List.of(
+                        new PromptOption(1, "BOOLEAN", "Keep Hand", null, null, player.username, null),
+                        new PromptOption(2, "BOOLEAN", "Mulligan", null, null, player.username, null)
+                )
+        ));
     }
 
     private void promptOpeningResources(PlayerInstance player) {
@@ -790,6 +816,13 @@ public class MatchManager implements Runnable {
                 + "\nChoose " + INITIAL_RESOURCE_COUNT + " distinct cards to put into your resources"
                 + " (e.g. '#resource 1,2').";
         transport.sendToPlayer(player.username, msg);
+        int required = Math.min(INITIAL_RESOURCE_COUNT, player.hand.size());
+        sendPrompt(player.username, new MatchPromptSnapshot(
+                "OPENING_RESOURCE",
+                "Choose " + required + " cards from your hand to place into resources.",
+                required, required, false,
+                buildHandCardOptions(player, player.hand)
+        ));
     }
 
     private boolean allPlayersFinishedStart() {
@@ -947,6 +980,7 @@ public class MatchManager implements Runnable {
             transport.sendToAll("ACTION [Round " + roundNumber + "]: Round Start.");
             firePhaseTriggers("ROUND_START", null);
             flushTriggersIfReady();
+            checkAndApplyLevelUps("ROUND_START");
             if (isMatchAborted() || checkAndHandleMatchEnd()) {
                 return;
             }
@@ -955,6 +989,7 @@ public class MatchManager implements Runnable {
         transport.sendToAll("ACTION [Round " + roundNumber + "]: " + active.username + "'s turn — START.");
         firePhaseTriggers("TURN_START", active);
         flushTriggersIfReady();
+        checkAndApplyLevelUps("TURN_START");
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
@@ -982,10 +1017,28 @@ public class MatchManager implements Runnable {
                         + initLine + "\n"
                         + "Reply with '#action <1-5>'.");
 
+        broadcastStateSnapshots();
+
+        List<PromptOption> actionOptions = new ArrayList<>();
+        actionOptions.add(new PromptOption(1, "ACTION", "Play a card", null, null, active.username, null));
+        actionOptions.add(new PromptOption(2, "ACTION", "Attack", null, null, active.username, null));
+        actionOptions.add(new PromptOption(3, "ACTION", "Use an activated ability", null, null, active.username, null));
+        actionOptions.add(new PromptOption(4, "ACTION", "Pass the turn", null, null, active.username, null));
+        if (initiativePlayerIndex == null) {
+            actionOptions.add(new PromptOption(5, "ACTION", "Take Initiative", null, null, active.username, null));
+        }
+        sendPrompt(active.username, new MatchPromptSnapshot(
+                "CHOOSE_ACTION",
+                "Your turn — choose an action.",
+                1, 1, false,
+                actionOptions
+        ));
+
         for (PlayerInstance player : players) {
             if (player != active) {
                 transport.sendToPlayer(player.username,
                         "ACTION [Round " + roundNumber + "]: " + active.username + "'s turn (PLAY).");
+                clearPrompt(player.username);
             }
         }
     }
@@ -1008,6 +1061,7 @@ public class MatchManager implements Runnable {
         // 2. Fire end-of-turn triggers.
         firePhaseTriggers("TURN_END", active);
         flushTriggersIfReady();
+        checkAndApplyLevelUps("TURN_END");
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
@@ -1018,6 +1072,7 @@ public class MatchManager implements Runnable {
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
+        broadcastStateSnapshots();
 
         // 4. If every alive player passed, finish the round and move to REGROUP.
         if (allAlivePlayersPassed()) {
@@ -1063,6 +1118,7 @@ public class MatchManager implements Runnable {
 
         firePhaseTriggers("ROUND_END", null);
         flushTriggersIfReady();
+        checkAndApplyLevelUps("ROUND_END");
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
@@ -1072,6 +1128,7 @@ public class MatchManager implements Runnable {
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
+        broadcastStateSnapshots();
 
         enterRegroup();
     }
@@ -1133,6 +1190,7 @@ public class MatchManager implements Runnable {
         if (isMatchAborted() || checkAndHandleMatchEnd()) {
             return;
         }
+        broadcastStateSnapshots();
 
         // 3. Each alive player may optionally resource 1 card from their hand.
         regroupStart = resolveNextRoundStartIndex();
@@ -1195,7 +1253,13 @@ public class MatchManager implements Runnable {
                 + "\nReply with '#target <1-" + player.hand.size() + ">' or '#skip' to decline.";
 
         List<Integer> choice = promptForIndices(
-                player, player.hand.size(), 1, 1, true, msg);
+                player, player.hand.size(), 1, 1, true, msg,
+                new MatchPromptSnapshot(
+                        "REGROUP_RESOURCE",
+                        "Optionally choose 1 card from your hand to place into resources.",
+                        1, 1, true,
+                        buildHandCardOptions(player, player.hand)
+                ));
         if (choice.isEmpty()) {
             if (!isMatchAborted()) {
                 transport.sendToPlayer(player.username, "REGROUP: Skipped resourcing a card.");
@@ -1216,6 +1280,7 @@ public class MatchManager implements Runnable {
                 + player.curResources + "/" + player.totalResources + ").");
 
         notifyZoneChange(chosen, player, Zone.HAND, Zone.RESOURCE);
+        broadcastStateSnapshots();
     }
 
     private List<PlayerInstance> getAlivePlayersFrom(int startIndex) {
@@ -1239,6 +1304,11 @@ public class MatchManager implements Runnable {
     private void enterEnd(PlayerInstance winner) {
         state = END;
         turnStep = null;
+        matchWinner = (winner == null) ? "DRAW" : winner.username;
+        for (PlayerInstance p : players) {
+            clearPrompt(p.username);
+        }
+        broadcastStateSnapshots();
         if (winner == null) {
             transport.sendToAll("END: Match over — it's a draw!");
         } else {
@@ -1364,7 +1434,13 @@ public class MatchManager implements Runnable {
                 .append(">' or '#skip' to choose another action.");
 
         List<Integer> chosenIndices = promptForIndices(
-                active, playable.size(), 1, 1, true, msg.toString());
+                active, playable.size(), 1, 1, true, msg.toString(),
+                new MatchPromptSnapshot(
+                        "PLAY_CARD",
+                        "Choose a card to play.",
+                        1, 1, true,
+                        buildHandCardOptions(active, playable)
+                ));
         if (chosenIndices.isEmpty()) {
             if (!isMatchAborted()) {
                 transport.sendToPlayer(active.username, "PLAY: Cancelled.");
@@ -1393,7 +1469,13 @@ public class MatchManager implements Runnable {
                     .append(">' or '#skip' to cancel.");
 
             List<Integer> hostChoice = promptForIndices(
-                    active, hostCandidates.size(), 1, 1, true, hostMsg.toString());
+                    active, hostCandidates.size(), 1, 1, true, hostMsg.toString(),
+                    new MatchPromptSnapshot(
+                            "UPGRADE_TARGET",
+                            "Choose a unit to attach " + displayName(upgradeDef) + " to.",
+                            1, 1, true,
+                            buildObjectOptions(hostCandidates, "UNIT")
+                    ));
             if (hostChoice.isEmpty()) {
                 if (!isMatchAborted()) {
                     transport.sendToPlayer(active.username, "PLAY: Cancelled.");
@@ -1712,7 +1794,13 @@ public class MatchManager implements Runnable {
                 .append(">' or '#skip' to choose another action.");
 
         List<Integer> atkChoice = promptForIndices(
-                active, attackers.size(), 1, 1, true, atkMsg.toString());
+                active, attackers.size(), 1, 1, true, atkMsg.toString(),
+                new MatchPromptSnapshot(
+                        "ATTACKER",
+                        "Choose a unit to attack with.",
+                        1, 1, true,
+                        buildObjectOptions(attackers, "UNIT")
+                ));
         if (atkChoice.isEmpty()) {
             if (!isMatchAborted()) {
                 transport.sendToPlayer(active.username, "ATTACK: Cancelled.");
@@ -1752,7 +1840,13 @@ public class MatchManager implements Runnable {
                 .append(">' or '#skip' to cancel.");
 
         List<Integer> tgtChoice = promptForIndices(
-                active, targets.size(), 1, 1, true, tgtMsg.toString());
+                active, targets.size(), 1, 1, true, tgtMsg.toString(),
+                new MatchPromptSnapshot(
+                        "ATTACK_TARGET",
+                        "Choose an attack target for " + displayName(attacker.getDefinition()) + ".",
+                        1, 1, true,
+                        buildObjectOptions(targets, "UNIT_OR_PLAYER")
+                ));
         if (tgtChoice.isEmpty()) {
             if (!isMatchAborted()) {
                 transport.sendToPlayer(active.username, "ATTACK: Cancelled.");
@@ -1815,6 +1909,7 @@ public class MatchManager implements Runnable {
             } else {
                 return false;
             }
+            notifyAttack(attacker);
             batchCompleted = true;
         } finally {
             endTriggerBatch(batchCompleted);
@@ -1869,8 +1964,32 @@ public class MatchManager implements Runnable {
         msg.append("\nReply with '#target <1-").append(choices.size())
                 .append(">' or '#skip' to choose another action.");
 
+        List<PromptOption> abilityOpts = new ArrayList<>(choices.size());
+        for (int i = 0; i < choices.size(); i++) {
+            ActivatableChoice choice = choices.get(i);
+            String desc = (choice.spec().description() != null && !choice.spec().description().isBlank())
+                    ? choice.spec().description()
+                    : choice.spec().execute().api();
+            String label = displayName(choice.source().getDefinition()) + " — " + desc
+                    + formatAbilityCost(choice.spec().cost());
+            CardDefinition srcDef = choice.source().getDefinition();
+            abilityOpts.add(new PromptOption(
+                    i + 1, "ABILITY", label,
+                    srcDef != null ? srcDef.getId() : null,
+                    getOrAssignInstanceId(choice.source()),
+                    choice.source().getOwner() != null ? choice.source().getOwner().username : null,
+                    null
+            ));
+        }
+
         List<Integer> picked = promptForIndices(
-                active, choices.size(), 1, 1, true, msg.toString());
+                active, choices.size(), 1, 1, true, msg.toString(),
+                new MatchPromptSnapshot(
+                        "ABILITY",
+                        "Choose an activated ability to use.",
+                        1, 1, true,
+                        abilityOpts
+                ));
         if (picked.isEmpty()) {
             if (!isMatchAborted()) {
                 transport.sendToPlayer(active.username, "ABILITY: Cancelled.");
@@ -1906,7 +2025,13 @@ public class MatchManager implements Runnable {
                         .append(">' or '#skip' to cancel.");
 
                 List<Integer> sacChoice = promptForIndices(
-                        active, sacCandidates.size(), 1, 1, true, sacMsg.toString());
+                        active, sacCandidates.size(), 1, 1, true, sacMsg.toString(),
+                        new MatchPromptSnapshot(
+                                "SACRIFICE",
+                                "Choose a permanent to sacrifice for " + displayName(source.getDefinition()) + ".",
+                                1, 1, true,
+                                buildObjectOptions(sacCandidates, "PERMANENT")
+                        ));
                 if (sacChoice.isEmpty()) {
                     if (!isMatchAborted()) {
                         transport.sendToPlayer(active.username, "ABILITY: Cancelled.");
@@ -2396,6 +2521,18 @@ public class MatchManager implements Runnable {
             boolean optional,
             String promptMessage
     ) {
+        return promptForIndices(chooser, candidateCount, minChoices, maxChoices, optional, promptMessage, null);
+    }
+
+    private List<Integer> promptForIndices(
+            PlayerInstance chooser,
+            int candidateCount,
+            int minChoices,
+            int maxChoices,
+            boolean optional,
+            String promptMessage,
+            MatchPromptSnapshot structuredPrompt
+    ) {
         if (chooser == null || candidateCount <= 0 || maxChoices <= 0) {
             return List.of();
         }
@@ -2417,7 +2554,11 @@ public class MatchManager implements Runnable {
         }
 
         try {
+            broadcastStateSnapshots();
             transport.sendToPlayer(chooser.username, promptMessage);
+            if (structuredPrompt != null) {
+                sendPrompt(chooser.username, structuredPrompt);
+            }
             List<Integer> chosen = pending.future().get();
             if (chosen == null || chosen.isEmpty()) {
                 return List.of();
@@ -2433,6 +2574,9 @@ public class MatchManager implements Runnable {
                 if (this.pendingTargetChoice == pending) {
                     this.pendingTargetChoice = null;
                 }
+            }
+            if (structuredPrompt != null) {
+                clearPrompt(chooser.username);
             }
         }
     }
@@ -2461,7 +2605,13 @@ public class MatchManager implements Runnable {
                 .append(effect.optional() ? "' or '#skip'." : "'.");
 
         List<Integer> chosen = promptForIndices(
-                chooser, candidates.size(), 1, 1, effect.optional(), msg.toString());
+                chooser, candidates.size(), 1, 1, effect.optional(), msg.toString(),
+                new MatchPromptSnapshot(
+                        "TARGET",
+                        "Choose " + promptLabel + " for " + effect.api() + ".",
+                        1, 1, effect.optional(),
+                        buildObjectOptions(candidates, baseType)
+                ));
         if (chosen.isEmpty()) {
             return List.of();
         }
@@ -2544,8 +2694,26 @@ public class MatchManager implements Runnable {
         }
         msg.append(effect.optional() ? " or '#skip'." : ".");
 
+        List<PromptOption> cardOpts = new ArrayList<>(snapshot.size());
+        for (int i = 0; i < snapshot.size(); i++) {
+            CardDefinition def = snapshot.get(i);
+            cardOpts.add(new PromptOption(
+                    i + 1, "CARD", formatCardDefinition(def),
+                    def != null ? def.getId() : null,
+                    null, zoneOwner.username,
+                    "hand".equals(zoneLabel) ? i : null
+            ));
+        }
+
         List<Integer> chosenIndices = promptForIndices(
-                chooser, snapshot.size(), requiredCount, requiredCount, effect.optional(), msg.toString());
+                chooser, snapshot.size(), requiredCount, requiredCount, effect.optional(), msg.toString(),
+                new MatchPromptSnapshot(
+                        "CARDS",
+                        "Choose " + (requiredCount == 1 ? "1 card" : requiredCount + " cards")
+                                + " from " + ownerLabel + " for " + effect.api() + ".",
+                        requiredCount, requiredCount, effect.optional(),
+                        cardOpts
+                ));
         if (chosenIndices.isEmpty()) {
             return List.of();
         }
@@ -2697,7 +2865,100 @@ public class MatchManager implements Runnable {
             for (List<Modifier> list : modifiers.values()) {
                 list.clear();
             }
+            activeAuras.clear();
         }
+    }
+
+    /**
+     * Incrementally reconciles all active continuous board auras (AuraSpec).
+     * Automatically attaches buffs to newly entered allies, updates buffs when a
+     * champion levels up (sourceDef changes), and detaches buffs when the source leaves play.
+     */
+    private boolean syncStaticAuras() {
+        boolean changed = false;
+        synchronized (modifiersLock) {
+            Set<AuraKey> desiredKeys = new LinkedHashSet<>();
+            Map<AuraKey, AuraSpec> desiredSpecs = new LinkedHashMap<>();
+
+            for (PlayerInstance owner : players) {
+                for (CardInstance card : owner.board) {
+                    if (!(card instanceof PermanentInstance source) || source.getZone() != Zone.BOARD) {
+                        continue;
+                    }
+                    if (source instanceof UnitInstance u && u.isDead()) {
+                        continue;
+                    }
+                    CardDefinition def = source.getDefinition();
+                    List<AuraSpec> auras = extractAuras(def);
+                    if (auras.isEmpty()) {
+                        continue;
+                    }
+                    for (int i = 0; i < auras.size(); i++) {
+                        AuraSpec aura = auras.get(i);
+                        if (aura == null) continue;
+                        for (PlayerInstance p : players) {
+                            for (CardInstance candidate : p.board) {
+                                if (!(candidate instanceof UnitInstance targetUnit)
+                                        || targetUnit.getZone() != Zone.BOARD
+                                        || targetUnit.isDead()) {
+                                    continue;
+                                }
+                                if (matchesCardDefinitionFilter(
+                                        aura.affected(), targetUnit.getDefinition(), targetUnit.getOwner(),
+                                        Zone.BOARD, owner, source, targetUnit)) {
+                                    AuraKey key = new AuraKey(source, def, i, targetUnit);
+                                    desiredKeys.add(key);
+                                    desiredSpecs.put(key, aura);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1. Detach auras that are no longer active
+            Iterator<Map.Entry<AuraKey, List<Modifier>>> it = activeAuras.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<AuraKey, List<Modifier>> entry = it.next();
+                if (!desiredKeys.contains(entry.getKey())) {
+                    for (Modifier mod : entry.getValue()) {
+                        mod.detach();
+                    }
+                    it.remove();
+                    changed = true;
+                }
+            }
+
+            // 2. Attach newly active auras
+            for (AuraKey key : desiredKeys) {
+                if (activeAuras.containsKey(key)) {
+                    continue;
+                }
+                AuraSpec spec = desiredSpecs.get(key);
+                List<Modifier> mods = new ArrayList<>();
+                if (spec.powerBonus() != 0 || spec.healthBonus() != 0) {
+                    Modifier statMod = new Modifier(spec.healthBonus(), spec.powerBonus(), key.target());
+                    statMod.attach();
+                    mods.add(statMod);
+                }
+                if (spec.grantedKeywords() != null) {
+                    for (String kw : spec.grantedKeywords()) {
+                        Modifier kwMod = new Modifier(kw, key.target());
+                        kwMod.attach();
+                        mods.add(kwMod);
+                    }
+                }
+                activeAuras.put(key, mods);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static List<AuraSpec> extractAuras(CardDefinition def) {
+        if (def instanceof UnitDefinition u) return u.getAuras();
+        if (def instanceof ArtifactDefinition a) return a.getAuras();
+        return List.of();
     }
 
     // --- Tokens --------------------------------------------------------------
@@ -2919,7 +3180,11 @@ public class MatchManager implements Runnable {
         int resolvedCount = 0;
         try {
             while (!isMatchAborted()) {
+                syncStaticAuras();
                 sweepDeadCards();
+                if (syncStaticAuras()) {
+                    sweepDeadCards();
+                }
                 checkAndApplyLevelUps();
                 if (checkAndHandleMatchEnd()) {
                     triggerQueue.clear();
@@ -3007,6 +3272,8 @@ public class MatchManager implements Runnable {
                 ? List.of(turnOwner)
                 : apnapPlayers();
 
+        notifyPhaseForLevelUps(phase, turnOwner);
+
         for (PlayerInstance viewer : scope) {
             for (CardInstance card : List.copyOf(viewer.board)) {
                 if (!(card instanceof PermanentInstance perm)
@@ -3089,7 +3356,17 @@ public class MatchManager implements Runnable {
                 + "\n  1) Yes (resolve)"
                 + "\n  2) No (decline)"
                 + "\nReply with '#target <1-2>' or '#skip'.";
-        List<Integer> choice = promptForIndices(entry.owner(), 2, 1, 1, true, msg);
+        List<Integer> choice = promptForIndices(
+                entry.owner(), 2, 1, 1, true, msg,
+                new MatchPromptSnapshot(
+                        "OPTIONAL_TRIGGER",
+                        "Optional trigger from " + sourceName + " — " + desc,
+                        1, 1, true,
+                        List.of(
+                                new PromptOption(1, "BOOLEAN", "Yes (resolve)", null, null, entry.owner().username, null),
+                                new PromptOption(2, "BOOLEAN", "No (decline)", null, null, entry.owner().username, null)
+                        )
+                ));
         return !choice.isEmpty() && choice.getFirst() == 0;
     }
 
@@ -3410,10 +3687,120 @@ public class MatchManager implements Runnable {
     }
 
     /**
+     * Advances ATTACK-based champion level-up progress (e.g. "I've attacked twice"
+     * with mode="ATTACK", validCard="SELF", boardOnly=true, or global ally attack counters).
+     */
+    private void notifyAttack(UnitInstance attacker) {
+        if (attacker == null || attacker.getDefinition() == null || attacker.getOwner() == null) {
+            return;
+        }
+        CardDefinition attackerDef = attacker.getDefinition();
+        PlayerInstance attackerOwner = attacker.getOwner();
+
+        CardRegistry registry;
+        synchronized (registryLock) {
+            registry = this.cardRegistry;
+        }
+
+        // 1. Global (non-boardOnly) champions
+        if (registry != null) {
+            for (PlayerInstance viewer : players) {
+                for (CardDefinition entry : registry.getAll()) {
+                    if (entry instanceof ChampionDefinition champDef
+                            && champDef.getLevelUp() != null
+                            && !champDef.getLevelUp().boardOnly()
+                            && "ATTACK".equals(champDef.getLevelUp().mode())
+                            && matchesCardDefinitionFilter(champDef.getLevelUp().validCard(),
+                                    attackerDef, attackerOwner, Zone.BOARD, viewer, null, attacker)) {
+                        globalChampionProgress
+                                .computeIfAbsent(viewer, k -> new HashMap<>())
+                                .merge(champDef.getId(), 1, Integer::sum);
+                    }
+                }
+            }
+        }
+
+        // 2. Board-only champions (advances while alive on BOARD; resets if they die)
+        for (PlayerInstance viewer : players) {
+            for (CardInstance card : viewer.board) {
+                if (card instanceof ChampionInstance champ
+                        && !champ.isLeveled()
+                        && !champ.isDead()
+                        && champ.getZone() == Zone.BOARD
+                        && champ.isBoardOnlyLevelUp()
+                        && champ.getLevelUpSpec() != null
+                        && "ATTACK".equals(champ.getLevelUpSpec().mode())
+                        && matchesCardDefinitionFilter(champ.getLevelUpSpec().validCard(),
+                                attackerDef, attackerOwner, Zone.BOARD, viewer, champ, attacker)) {
+                    champ.addLevelUpProgress(1);
+                }
+            }
+        }
+    }
+
+    /**
+     * Advances PHASE-based champion level-up progress (e.g. "I've survived 3 Round Ends"
+     * with mode="PHASE", phase="ROUND_END", boardOnly=true).
+     */
+    private void notifyPhaseForLevelUps(String phase, PlayerInstance turnOwner) {
+        if (phase == null || phase.isBlank()) {
+            return;
+        }
+        List<PlayerInstance> scope = (turnOwner != null && !TURN_TRIGGERS_WATCH_ALL_BOARDS)
+                ? List.of(turnOwner)
+                : apnapPlayers();
+
+        CardRegistry registry;
+        synchronized (registryLock) {
+            registry = this.cardRegistry;
+        }
+
+        if (registry != null) {
+            for (PlayerInstance viewer : scope) {
+                for (CardDefinition entry : registry.getAll()) {
+                    if (entry instanceof ChampionDefinition champDef
+                            && champDef.getLevelUp() != null
+                            && !champDef.getLevelUp().boardOnly()
+                            && "PHASE".equals(champDef.getLevelUp().mode())
+                            && phase.equalsIgnoreCase(champDef.getLevelUp().phase())) {
+                        globalChampionProgress
+                                .computeIfAbsent(viewer, k -> new HashMap<>())
+                                .merge(champDef.getId(), 1, Integer::sum);
+                    }
+                }
+            }
+        }
+
+        for (PlayerInstance viewer : scope) {
+            for (CardInstance card : viewer.board) {
+                if (card instanceof ChampionInstance champ
+                        && !champ.isLeveled()
+                        && !champ.isDead()
+                        && champ.getZone() == Zone.BOARD
+                        && champ.isBoardOnlyLevelUp()
+                        && champ.getLevelUpSpec() != null
+                        && "PHASE".equals(champ.getLevelUpSpec().mode())
+                        && phase.equalsIgnoreCase(champ.getLevelUpSpec().phase())) {
+                    champ.addLevelUpProgress(1);
+                }
+            }
+        }
+    }
+
+    /**
      * Call after notifyZoneChange(...) and whenever a ChampionInstance enters BOARD
      * (so a global champion played after meeting its threshold flips immediately).
      */
     public void checkAndApplyLevelUps() {
+        checkAndApplyLevelUps(null);
+    }
+
+    /**
+     * Checks all living champions on board for level-up.
+     * Champions with a non-blank levelUpPhase (e.g. "ROUND_START" or "ROUND_END")
+     * only flip when currentPhase matches that phase.
+     */
+    public void checkAndApplyLevelUps(String currentPhase) {
         CardRegistry registry;
         synchronized (registryLock) {
             registry = this.cardRegistry;
@@ -3421,6 +3808,7 @@ public class MatchManager implements Runnable {
         if (registry == null) {
             return;
         }
+        boolean anyLeveled = false;
         for (PlayerInstance player : players) {
             for (CardInstance card : player.board) {
                 if (!(card instanceof ChampionInstance champ)
@@ -3433,9 +3821,20 @@ public class MatchManager implements Runnable {
                 if (spec == null) {
                     continue;
                 }
-                int progress = spec.boardOnly()
-                        ? champ.getLevelUpProgress()
-                        : getGlobalChampionProgress(player, champ.getDefinition().getId());
+                String requiredPhase = spec.levelUpPhase();
+                if (requiredPhase != null && !requiredPhase.isBlank()) {
+                    if (currentPhase == null || !requiredPhase.equalsIgnoreCase(currentPhase)) {
+                        continue;
+                    }
+                }
+                int progress;
+                if ("BOARD_COUNT".equals(spec.mode())) {
+                    progress = countBoardMatches(spec, player, champ);
+                } else {
+                    progress = spec.boardOnly()
+                            ? champ.getLevelUpProgress()
+                            : getGlobalChampionProgress(player, champ.getDefinition().getId());
+                }
                 if (champ.canLevelUp(progress)) {
                     ChampionDefinition leveledForm;
                     synchronized (registryLock) {
@@ -3445,6 +3844,7 @@ public class MatchManager implements Runnable {
                             ? champ.getDefinition().getName()
                             : champ.getDefinition().getId();
                     if (champ.levelUp(leveledForm)) {
+                        anyLeveled = true;
                         String newName = leveledForm.getName() != null ? leveledForm.getName() : leveledForm.getId();
                         transport.sendToAll("LEVEL UP: " + player.username + "'s "
                                 + oldName + " leveled up into " + newName + "!");
@@ -3452,6 +3852,32 @@ public class MatchManager implements Runnable {
                 }
             }
         }
+        if (anyLeveled) {
+            syncStaticAuras();
+            broadcastStateSnapshots();
+        }
+    }
+
+    private int countBoardMatches(LevelUpSpec spec, PlayerInstance viewer, ChampionInstance watcher) {
+        if (spec == null || viewer == null) {
+            return 0;
+        }
+        int count = 0;
+        for (PlayerInstance p : players) {
+            for (CardInstance card : p.board) {
+                if (card == null || card.getZone() != Zone.BOARD) {
+                    continue;
+                }
+                if (card instanceof UnitInstance u && u.isDead()) {
+                    continue;
+                }
+                if (matchesCardDefinitionFilter(
+                        spec.validCard(), card.getDefinition(), card.getOwner(), Zone.BOARD, viewer, watcher, card)) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     private boolean matchesZoneLevelUp(
@@ -3474,6 +3900,325 @@ public class MatchManager implements Runnable {
             return false;
         }
         return matchesCardDefinitionFilter(spec.validCard(), movedDef, movedOwner, origin, viewer, watcher, movedInstance);
+    }
+
+    // --- Structured #STATE / #PROMPT Snapshots for GUI Clients ---------------
+
+    private int getOrAssignInstanceId(CardInstance card) {
+        if (card == null) {
+            return -1;
+        }
+        return instanceIds.computeIfAbsent(card, k -> nextInstanceId++);
+    }
+
+    public MatchStateSnapshot buildStateSnapshotFor(PlayerInstance viewer) {
+        if (viewer == null) {
+            return null;
+        }
+        String acting = (!players.isEmpty() && activePlayerIndex >= 0 && activePlayerIndex < players.size())
+                ? players.get(activePlayerIndex).username
+                : null;
+        String initHolder = (initiativePlayerIndex != null
+                && initiativePlayerIndex >= 0
+                && initiativePlayerIndex < players.size())
+                ? players.get(initiativePlayerIndex).username
+                : null;
+
+        PlayerSnapshot selfSnap = buildPlayerSnapshot(viewer, true);
+        List<PlayerSnapshot> oppSnaps = new ArrayList<>();
+        for (PlayerInstance p : players) {
+            if (p != viewer) {
+                oppSnaps.add(buildPlayerSnapshot(p, false));
+            }
+        }
+
+        return new MatchStateSnapshot(
+                roundNumber,
+                state != null ? state.name() : LOBBY.name(),
+                turnStep != null ? turnStep.name() : null,
+                acting,
+                initHolder,
+                matchWinner,
+                selfSnap,
+                oppSnaps
+        );
+    }
+
+    private PlayerSnapshot buildPlayerSnapshot(PlayerInstance player, boolean includePrivateHand) {
+        List<String> handIds = includePrivateHand
+                ? player.hand.stream().map(CardDefinition::getId).toList()
+                : List.of();
+        List<String> discardIds = player.discard.stream().map(CardDefinition::getId).toList();
+        List<String> exileIds = player.exile.stream().map(CardDefinition::getId).toList();
+
+        List<PermanentSnapshot> artifacts = new ArrayList<>();
+        List<PermanentSnapshot> units = new ArrayList<>();
+        for (CardInstance card : player.board) {
+            if (card instanceof UnitInstance unit) {
+                units.add(buildPermanentSnapshot(unit, player));
+            } else if (card instanceof ArtifactInstance artifact) {
+                artifacts.add(buildPermanentSnapshot(artifact, player));
+            }
+        }
+
+        int deckCount = (player.deck != null && player.deck.getCards() != null)
+                ? player.deck.getCards().size()
+                : 0;
+
+        // Gather deck aspects & distinct champions across all zones of this player
+        Set<String> aspectNames = new LinkedHashSet<>();
+        Map<String, ChampionDefinition> baseChampions = new LinkedHashMap<>();
+        collectPlayerDeckMeta(player, aspectNames, baseChampions);
+
+        List<ChampionStatusSnapshot> championStatuses = new ArrayList<>();
+        for (ChampionDefinition baseDef : baseChampions.values()) {
+            LevelUpSpec spec = baseDef.getLevelUp();
+            int threshold = spec != null ? spec.threshold() : 0;
+            String leveledId = spec != null ? spec.leveledFormId() : null;
+
+            boolean isLeveled = false;
+            ChampionInstance matchingBoardChamp = null;
+            int progress = (spec != null && !spec.boardOnly() && !"BOARD_COUNT".equals(spec.mode()))
+                    ? getGlobalChampionProgress(player, baseDef.getId())
+                    : 0;
+
+            for (CardInstance boardCard : player.board) {
+                if (boardCard instanceof ChampionInstance champ && champ.getDefinition() != null) {
+                    String cid = champ.getDefinition().getId();
+                    if (baseDef.getId().equals(cid) || (leveledId != null && leveledId.equals(cid))) {
+                        matchingBoardChamp = champ;
+                        if (champ.isLeveled() || (leveledId != null && leveledId.equals(cid))) {
+                            isLeveled = true;
+                        }
+                        if (spec != null && spec.boardOnly() && !"BOARD_COUNT".equals(spec.mode())) {
+                            progress = Math.max(progress, champ.getLevelUpProgress());
+                        }
+                    }
+                }
+            }
+            if (spec != null && "BOARD_COUNT".equals(spec.mode())) {
+                progress = countBoardMatches(spec, player, matchingBoardChamp);
+            }
+            if (threshold > 0 && progress >= threshold && (spec == null || !spec.boardOnly())) {
+                // Keep progress capped cleanly at threshold for display once reached
+                progress = Math.min(progress, threshold);
+            }
+
+            String activeId = (isLeveled && leveledId != null) ? leveledId : baseDef.getId();
+            championStatuses.add(new ChampionStatusSnapshot(
+                    baseDef.getId(), activeId, progress, threshold, isLeveled
+            ));
+        }
+
+        return new PlayerSnapshot(
+                player.username,
+                player.hp,
+                40,
+                player.curResources,
+                player.totalResources,
+                player.hand.size(),
+                deckCount,
+                player.discard.size(),
+                player.exile.size(),
+                player.hp <= 0,
+                handIds,
+                discardIds,
+                exileIds,
+                artifacts,
+                units,
+                aspectNames,
+                championStatuses
+        );
+    }
+
+    private void collectPlayerDeckMeta(
+            PlayerInstance player,
+            Set<String> aspectNames,
+            Map<String, ChampionDefinition> baseChampions
+    ) {
+        List<CardDefinition> allOwned = new ArrayList<>();
+        if (player.deck != null && player.deck.getCards() != null) allOwned.addAll(player.deck.getCards());
+        allOwned.addAll(player.hand);
+        allOwned.addAll(player.discard);
+        allOwned.addAll(player.exile);
+        for (ResourceInstance r : player.resources) {
+            if (r.getDefinition() != null) allOwned.add(r.getDefinition());
+        }
+        for (CardInstance b : player.board) {
+            if (b.getDefinition() != null) allOwned.add(b.getDefinition());
+        }
+
+        for (CardDefinition def : allOwned) {
+            if (def == null) continue;
+            if (def.getAspects() != null) {
+                for (Aspect a : def.getAspects()) {
+                    if (a != null) aspectNames.add(a.name());
+                }
+            }
+            if (def instanceof ChampionDefinition champ) {
+                if (champ.getLevelUp() != null) {
+                    baseChampions.putIfAbsent(champ.getId(), champ);
+                } else if (cardRegistry != null) {
+                    // If currently leveled on board, resolve its base champion definition
+                    for (CardDefinition entry : cardRegistry.getAll()) {
+                        if (entry instanceof ChampionDefinition base
+                                && base.getLevelUp() != null
+                                && champ.getId().equals(base.getLevelUp().leveledFormId())) {
+                            baseChampions.putIfAbsent(base.getId(), base);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private PermanentSnapshot buildPermanentSnapshot(PermanentInstance perm, PlayerInstance owner) {
+        int id = getOrAssignInstanceId(perm);
+        CardDefinition def = perm.getDefinition();
+        String cardId = def != null ? def.getId() : null;
+
+        boolean hasUsableAbility = false;
+        for (ActivatedAbilitySpec spec : perm.getActivatableAbilities()) {
+            if (isActivatedAbilityUsable(spec, perm, owner)) {
+                hasUsableAbility = true;
+                break;
+            }
+        }
+
+        if (perm instanceof UnitInstance unit) {
+            Integer levelProg = null;
+            boolean leveled = false;
+            if (unit instanceof ChampionInstance champ) {
+                leveled = champ.isLeveled();
+                LevelUpSpec spec = champ.getLevelUpSpec();
+                if (spec != null) {
+                    levelProg = spec.boardOnly()
+                            ? champ.getLevelUpProgress()
+                            : getGlobalChampionProgress(owner, champ.getDefinition().getId());
+                }
+            }
+            List<String> upgradeIds = unit.getAttachedUpgrades().stream()
+                    .map(u -> u.getDefinition() != null ? u.getDefinition().getId() : null)
+                    .filter(Objects::nonNull)
+                    .toList();
+
+            return new PermanentSnapshot(
+                    id,
+                    cardId,
+                    unit.power,
+                    unit.health,
+                    unit.getMaxHp(),
+                    levelProg,
+                    leveled,
+                    unit.isTapped,
+                    unit.hasEnteredThisTurn(),
+                    CombatResolver.canAttack(unit),
+                    hasUsableAbility,
+                    unit.getKeywords(),
+                    upgradeIds
+            );
+        }
+
+        return new PermanentSnapshot(
+                id,
+                cardId,
+                null,
+                null,
+                null,
+                null,
+                false,
+                perm.isTapped,
+                false,
+                false,
+                hasUsableAbility,
+                Set.of(),
+                List.of()
+        );
+    }
+
+    private void broadcastStateSnapshots() {
+        if (players.isEmpty()) {
+            return;
+        }
+        for (PlayerInstance player : players) {
+            MatchStateSnapshot snap = buildStateSnapshotFor(player);
+            if (snap != null) {
+                transport.sendToPlayer(player.username, MatchProtocol.encodeState(snap));
+            }
+        }
+    }
+
+    private void sendPrompt(String username, MatchPromptSnapshot prompt) {
+        if (username != null && prompt != null) {
+            transport.sendToPlayer(username, MatchProtocol.encodePrompt(prompt));
+        }
+    }
+
+    private void clearPrompt(String username) {
+        if (username != null) {
+            transport.sendToPlayer(username, MatchProtocol.encodePrompt(MatchPromptSnapshot.clear()));
+        }
+    }
+
+    private List<PromptOption> buildHandCardOptions(PlayerInstance owner, List<CardDefinition> cards) {
+        List<PromptOption> opts = new ArrayList<>(cards.size());
+        // Track occurrence count when duplicate card references exist in hand
+        Map<CardDefinition, Integer> searchFrom = new IdentityHashMap<>();
+        for (int i = 0; i < cards.size(); i++) {
+            CardDefinition def = cards.get(i);
+            int start = searchFrom.getOrDefault(def, 0);
+            int handIdx = -1;
+            for (int h = start; h < owner.hand.size(); h++) {
+                if (owner.hand.get(h) == def) {
+                    handIdx = h;
+                    searchFrom.put(def, h + 1);
+                    break;
+                }
+            }
+            opts.add(new PromptOption(
+                    i + 1,
+                    "CARD_IN_HAND",
+                    formatCardDefinition(def),
+                    def != null ? def.getId() : null,
+                    null,
+                    owner.username,
+                    handIdx >= 0 ? handIdx : null
+            ));
+        }
+        return opts;
+    }
+
+    private List<PromptOption> buildObjectOptions(List<?> candidates, String baseType) {
+        List<PromptOption> opts = new ArrayList<>(candidates.size());
+        for (int i = 0; i < candidates.size(); i++) {
+            Object candidate = candidates.get(i);
+            String label = formatCandidate(candidate, baseType);
+            if (candidate instanceof PlayerInstance player) {
+                opts.add(new PromptOption(i + 1, "PLAYER", label, null, null, player.username, null));
+            } else if (candidate instanceof CardInstance card) {
+                String kind = switch (card) {
+                    case UnitInstance ignored -> "UNIT";
+                    case ArtifactInstance ignored -> "ARTIFACT";
+                    case UpgradeInstance ignored -> "UPGRADE";
+                    case ResourceInstance ignored -> "RESOURCE";
+                    default -> "CARD";
+                };
+                CardDefinition def = card.getDefinition();
+                opts.add(new PromptOption(
+                        i + 1,
+                        kind,
+                        label,
+                        def != null ? def.getId() : null,
+                        getOrAssignInstanceId(card),
+                        card.getOwner() != null ? card.getOwner().username : null,
+                        null
+                ));
+            } else {
+                opts.add(new PromptOption(i + 1, baseType, label, null, null, null, null));
+            }
+        }
+        return opts;
     }
 
     public List<PlayerInstance> getPlayers() {

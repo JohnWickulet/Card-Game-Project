@@ -25,8 +25,8 @@ class CardRegistryTest {
         CardRegistry registry = new CardRegistry();
         registry.loadFromDirectory(STARTER_CARDS_DIR);
 
-        assertEquals(10, registry.getAll().size());
-        assertEquals(9, registry.getCollectible().size());
+        assertEquals(47, registry.getAll().size());
+        assertEquals(41, registry.getCollectible().size());
 
         // Champion with chained Round End trigger + 19-unit-death Level Up
         ChampionDefinition baradDur = assertInstanceOf(ChampionDefinition.class, registry.get("barad_dur"));
@@ -74,6 +74,23 @@ class CardRegistryTest {
         assertEquals(5, sauron.getPower());
         assertEquals(15, sauron.getHealth());
         assertNull(sauron.getLevelUp());
+
+        // Champion with continuous board aura + Round Start 4+ allies level-up
+        ChampionDefinition aragorn = assertInstanceOf(ChampionDefinition.class, registry.get("aragorn"));
+        assertEquals(1, aragorn.getAuras().size());
+        assertEquals("UNIT.YOU_CTRL", aragorn.getAuras().getFirst().affected());
+        assertEquals(1, aragorn.getAuras().getFirst().powerBonus());
+        assertEquals(1, aragorn.getAuras().getFirst().healthBonus());
+        assertEquals("BOARD_COUNT", aragorn.getLevelUp().mode());
+        assertEquals("ROUND_START", aragorn.getLevelUp().levelUpPhase());
+        assertEquals(4, aragorn.getLevelUp().threshold());
+        assertEquals("aragorn_king", aragorn.getLevelUp().leveledFormId());
+
+        ChampionDefinition aragornKing = assertInstanceOf(ChampionDefinition.class, registry.get("aragorn_king"));
+        assertFalse(aragornKing.isCollectible());
+        assertEquals(2, aragornKing.getAuras().getFirst().powerBonus());
+        assertEquals(1, aragornKing.getAuras().getFirst().healthBonus());
+        assertEquals(Set.of("TRAMPLE"), aragornKing.getAuras().getFirst().grantedKeywords());
 
         // Unit with Forge-style ETB ChangesZone trigger
         UnitDefinition orc = assertInstanceOf(UnitDefinition.class, registry.get("orc_raider"));
@@ -169,5 +186,53 @@ class CardRegistryTest {
                 () -> registry.loadFromDirectory(tempDir)
         );
         assertTrue(ex.getMessage().contains("missing_leveled_form"));
+    }
+
+    @Test
+    void loadsAttackAndPhaseLevelUpChampions(@TempDir Path tempDir) throws Exception {
+        String leveled = """
+                {
+                  "id": "duelist_lvl2",
+                  "name": "Blade Duelist, Ascended",
+                  "cardType": "CHAMPION",
+                  "cost": 3,
+                  "aspects": ["RED"],
+                  "collectible": false,
+                  "power": 5,
+                  "health": 5
+                }
+                """;
+        String attackChamp = """
+                {
+                  "id": "duelist_lvl1",
+                  "name": "Blade Duelist",
+                  "cardType": "CHAMPION",
+                  "cost": 3,
+                  "aspects": ["RED"],
+                  "power": 3,
+                  "health": 3,
+                  "levelUp": {
+                    "mode": "ATTACK",
+                    "validCard": "SELF",
+                    "threshold": 2,
+                    "leveledFormId": "duelist_lvl2",
+                    "boardOnly": true,
+                    "levelUpPhase": "ROUND_END"
+                  }
+                }
+                """;
+        Files.writeString(tempDir.resolve("duelist_lvl2.json"), leveled);
+        Files.writeString(tempDir.resolve("duelist_lvl1.json"), attackChamp);
+
+        CardRegistry registry = new CardRegistry();
+        registry.loadFromDirectory(tempDir);
+
+        ChampionDefinition champ = assertInstanceOf(ChampionDefinition.class, registry.get("duelist_lvl1"));
+        assertNotNull(champ.getLevelUp());
+        assertEquals("ATTACK", champ.getLevelUp().mode());
+        assertEquals("SELF", champ.getLevelUp().validCard());
+        assertEquals(2, champ.getLevelUp().threshold());
+        assertTrue(champ.getLevelUp().boardOnly());
+        assertEquals("ROUND_END", champ.getLevelUp().levelUpPhase());
     }
 }

@@ -41,6 +41,28 @@ public class CardRegistry {
                                 "Unit " + unit.getId() + " has unknown keyword: '" + keyword + "'");
                     }
                 }
+                for (CardSpecs.AuraSpec aura : unit.getAuras()) {
+                    if (aura != null && aura.grantedKeywords() != null) {
+                        for (String kw : aura.grantedKeywords()) {
+                            if (!CardSpecs.Keywords.isValid(kw)) {
+                                throw new IllegalStateException(
+                                        "Unit " + unit.getId() + " aura has unknown keyword: '" + kw + "'");
+                            }
+                        }
+                    }
+                }
+            }
+            if (def instanceof ArtifactDefinition artifact) {
+                for (CardSpecs.AuraSpec aura : artifact.getAuras()) {
+                    if (aura != null && aura.grantedKeywords() != null) {
+                        for (String kw : aura.grantedKeywords()) {
+                            if (!CardSpecs.Keywords.isValid(kw)) {
+                                throw new IllegalStateException(
+                                        "Artifact " + artifact.getId() + " aura has unknown keyword: '" + kw + "'");
+                            }
+                        }
+                    }
+                }
             }
             if (def instanceof ChampionDefinition champion && champion.getLevelUp() != null) {
                 CardSpecs.LevelUpSpec levelUp = champion.getLevelUp();
@@ -51,6 +73,10 @@ public class CardRegistry {
                 if (levelUp.mode() == null || levelUp.mode().isBlank()) {
                     throw new IllegalStateException(
                             "Champion " + champion.getId() + " has missing levelUp mode");
+                }
+                if ("PHASE".equals(levelUp.mode()) && (levelUp.phase() == null || levelUp.phase().isBlank())) {
+                    throw new IllegalStateException(
+                            "Champion " + champion.getId() + " has PHASE levelUp mode with missing phase");
                 }
                 String leveledId = levelUp.leveledFormId();
                 if (leveledId == null || !cards.containsKey(leveledId)) {

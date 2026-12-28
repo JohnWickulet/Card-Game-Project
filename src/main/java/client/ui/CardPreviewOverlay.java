@@ -28,7 +28,14 @@ public class CardPreviewOverlay extends JComponent {
     private static final double DRAG_PIXELS_PER_CARD = 145.0;
     private static final int DRAG_THRESHOLD_PX = 8;
 
-    private record PreviewEntry(String roleLabel, CardDefinition card, BufferedImage snapshot) {}
+    private record PreviewEntry(
+            String roleLabel,
+            CardDefinition card,
+            BufferedImage snapshot,
+            List<CardViewPanel.KeywordHitbox> keywordHitboxes
+    ) {}
+
+    private record RenderedCard(BufferedImage snapshot, List<CardViewPanel.KeywordHitbox> keywordHitboxes) {}
 
     private final JRootPane rootPane;
     private final Component previousGlassPane;
@@ -39,6 +46,10 @@ public class CardPreviewOverlay extends JComponent {
     private double slideStartIndex = 0.0;
     private long slideStartNanos = 0L;
     private boolean sliding = false;
+
+    // Hover state for keyword rule tooltip card in preview
+    private String hoveredKeyword = null;
+    private Point hoveredKeywordAnchor = null;
 
     // Mouse drag state
     private boolean pressedOnCard = false;
@@ -55,10 +66,20 @@ public class CardPreviewOverlay extends JComponent {
     private Rectangle leftArrowBounds = new Rectangle();
     private Rectangle rightArrowBounds = new Rectangle();
 
-    private CardPreviewOverlay(JRootPane rootPane, CardDefinition mainCard, CardRegistry registry) {
+    private CardPreviewOverlay(
+            JRootPane rootPane,
+            CardDefinition mainCard,
+            List<String> attachedEquipmentIds,
+            CardRegistry registry
+    ) {
         this.rootPane = rootPane;
         this.previousGlassPane = rootPane.getGlassPane();
-        this.entries = buildEntries(mainCard, registry);
+
+        BuiltEntries built = buildEntries(mainCard, attachedEquipmentIds, registry);
+        this.entries = built.entries();
+        this.activeIndex = built.mainCardIndex();
+        this.displayIndex = built.mainCardIndex();
+        this.slideStartIndex = built.mainCardIndex();
         this.openStartNanos = System.nanoTime();
 
         setOpaque(false);
@@ -78,7 +99,16 @@ public class CardPreviewOverlay extends JComponent {
             }
 
             @Override
+            public void mouseMoved(MouseEvent e) {
+                updateHoveredKeyword(e.getPoint());
+            }
+
+            @Override
             public void mouseDragged(MouseEvent e) {
+                if (hoveredKeyword != null) {
+                    hoveredKeyword = null;
+                    hoveredKeywordAnchor = null;
+                }
                 if (!pressedOnCard || entries.size() <= 1) return;
                 int dx = e.getX() - dragStartX;
                 if (!didDrag && Math.abs(dx) >= DRAG_THRESHOLD_PX) {
@@ -144,6 +174,8 @@ public class CardPreviewOverlay extends JComponent {
         if (targetIndex == activeIndex && Math.abs(displayIndex - targetIndex) < 0.001) {
             return;
         }
+        this.hoveredKeyword = null;
+        this.hoveredKeywordAnchor = null;
         this.slideStartIndex = this.displayIndex;
         this.activeIndex = targetIndex;
         this.slideStartNanos = System.nanoTime();
@@ -190,10 +222,23 @@ public class CardPreviewOverlay extends JComponent {
      * Call this on right-click from DeckbuilderPanel OR TabletopPanel!
      */
     public static void show(Component anyComponentInFrame, CardDefinition card, CardRegistry registry) {
+        show(anyComponentInFrame, card, List.of(), registry);
+    }
+
+    /**
+     * Shows a card preview with any attached equipment fanned out to the LEFT of the card
+     * and leveled forms / tokens fanned out to the RIGHT!
+     */
+    public static void show(
+            Component anyComponentInFrame,
+            CardDefinition card,
+            List<String> attachedEquipmentIds,
+            CardRegistry registry
+    ) {
         JRootPane root = SwingUtilities.getRootPane(anyComponentInFrame);
         if (root == null) return;
 
-        CardPreviewOverlay overlay = new CardPreviewOverlay(root, card, registry);
+        CardPreviewOverlay overlay = new CardPreviewOverlay(root, card, attachedEquipmentIds, registry);
         root.setGlassPane(overlay);
         overlay.setVisible(true);
         overlay.requestFocusInWindow();
@@ -265,7 +310,152 @@ public class CardPreviewOverlay extends JComponent {
         // 4. Bottom pill under the front card (like "ELISE NIVEAU 1" in LoR)
         drawBottomRolePill(g2, centerX, centerY + CARD_H / 2 + 16);
 
+        // 4. Floating Keyword Explanation Card when hovering a keyword icon on the active card!
+        if (hoveredKeyword != null && hoveredKeywordAnchor != null && !didDrag && !sliding) {
+            drawKeywordTooltipCard(g2, hoveredKeyword, hoveredKeywordAnchor, w, h);
+        }
+
         g2.dispose();
+    }
+
+    private void updateHoveredKeyword(Point screenPt) {
+        if (didDrag || sliding || activeIndex < 0 || activeIndex >= entries.size()
+                || activeIndex >= cardTransforms.size()) {
+            if (hoveredKeyword != null) {
+                hoveredKeyword = null;
+                hoveredKeywordAnchor = null;
+                repaint();
+            }
+            return;
+        }
+
+        PreviewEntry active = entries.get(activeIndex);
+        if (active.keywordHitboxes().isEmpty()) {
+            if (hoveredKeyword != null) {
+                hoveredKeyword = null;
+                hoveredKeywordAnchor = null;
+                repaint();
+            }
+            return;
+        }
+
+        AffineTransform tx = cardTransforms.get(activeIndex);
+        try {
+            Point2D local = tx.inverseTransform(screenPt, null);
+            for (CardViewPanel.KeywordHitbox hb : active.keywordHitboxes()) {
+                if (hb.bounds().contains(local.getX(), local.getY())) {
+                    Point2D topCenterLocal = new Point2D.Double(
+                            hb.bounds().getCenterX(), hb.bounds().getMinY());
+                    Point2D anchor = tx.transform(topCenterLocal, null);
+                    String found = hb.keyword();
+                    if (!found.equals(hoveredKeyword)) {
+                        hoveredKeyword = found;
+                        hoveredKeywordAnchor = new Point((int) Math.round(anchor.getX()), (int) Math.round(anchor.getY()));
+                        repaint();
+                    }
+                    return;
+                }
+            }
+        } catch (NoninvertibleTransformException ignored) {
+        }
+
+        if (hoveredKeyword != null) {
+            hoveredKeyword = null;
+            hoveredKeywordAnchor = null;
+            repaint();
+        }
+    }
+
+    private static void drawKeywordTooltipCard(Graphics2D g2, String keyword, Point anchor, int overlayW, int overlayH) {
+        String title = UiTheme.keywordDisplayName(keyword).toUpperCase();
+        String desc = UiTheme.keywordDescription(keyword);
+
+        Font titleFont = new Font("SansSerif", Font.BOLD, 13);
+        Font bodyFont = new Font("SansSerif", Font.PLAIN, 12);
+        FontMetrics bodyFm = g2.getFontMetrics(bodyFont);
+
+        int maxTextW = 240;
+        List<String> lines = wrapTooltipText(bodyFm, desc, maxTextW);
+        int padX = 14;
+        int padY = 12;
+        int headerH = 22;
+        int bodyH = lines.size() * bodyFm.getHeight();
+
+        int boxW = maxTextW + padX * 2;
+        int boxH = padY + headerH + 8 + bodyH + padY;
+
+        int bx = Math.max(14, Math.min(overlayW - boxW - 14, anchor.x - boxW / 2));
+        int by = anchor.y - boxH - 12;
+        boolean placedBelow = false;
+        if (by < 14) {
+            by = Math.min(overlayH - boxH - 14, anchor.y + 34);
+            placedBelow = true;
+        }
+
+        RoundRectangle2D card = new RoundRectangle2D.Float(bx, by, boxW, boxH, 12, 12);
+        // Drop shadow
+        g2.setColor(new Color(0, 0, 0, 175));
+        g2.fill(new RoundRectangle2D.Float(bx + 2, by + 4, boxW, boxH, 12, 12));
+
+        // Dark obsidian interior + warm gold border
+        g2.setColor(new Color(14, 17, 28, 248));
+        g2.fill(card);
+        g2.setColor(UiTheme.ACCENT_GOLD);
+        g2.setStroke(new BasicStroke(1.5f));
+        g2.draw(card);
+
+        // Pointer triangle toward hovered icon
+        int tipX = Math.max(bx + 16, Math.min(bx + boxW - 16, anchor.x));
+        if (!placedBelow) {
+            Polygon tri = new Polygon(
+                    new int[]{tipX - 7, tipX + 7, tipX},
+                    new int[]{by + boxH - 1, by + boxH - 1, by + boxH + 8},
+                    3
+            );
+            g2.setColor(new Color(14, 17, 28, 248));
+            g2.fillPolygon(tri);
+            g2.setColor(UiTheme.ACCENT_GOLD);
+            g2.drawLine(tipX - 7, by + boxH, tipX, by + boxH + 8);
+            g2.drawLine(tipX + 7, by + boxH, tipX, by + boxH + 8);
+        }
+
+        // Icon + Keyword Title
+        UiTheme.drawKeywordSymbol(g2, keyword, bx + padX, by + padY, 18);
+        g2.setFont(titleFont);
+        g2.setColor(UiTheme.ACCENT_GOLD);
+        g2.drawString(title, bx + padX + 24, by + padY + 14);
+
+        // Subtle divider
+        int divY = by + padY + headerH + 2;
+        g2.setColor(new Color(148, 163, 184, 90));
+        g2.setStroke(new BasicStroke(1f));
+        g2.drawLine(bx + padX, divY, bx + boxW - padX, divY);
+
+        // Wrapped explanation text
+        g2.setFont(bodyFont);
+        g2.setColor(UiTheme.TEXT_PRIMARY);
+        int cy = divY + 6 + bodyFm.getAscent();
+        for (String line : lines) {
+            g2.drawString(line, bx + padX, cy);
+            cy += bodyFm.getHeight();
+        }
+    }
+
+    private static List<String> wrapTooltipText(FontMetrics fm, String text, int maxW) {
+        List<String> out = new ArrayList<>();
+        if (text == null || text.isBlank()) return out;
+        StringBuilder cur = new StringBuilder();
+        for (String word : text.split("\\s+")) {
+            String candidate = cur.isEmpty() ? word : cur + " " + word;
+            if (fm.stringWidth(candidate) > maxW && !cur.isEmpty()) {
+                out.add(cur.toString());
+                cur = new StringBuilder(word);
+            } else {
+                cur = new StringBuilder(candidate);
+            }
+        }
+        if (!cur.isEmpty()) out.add(cur.toString());
+        return out;
     }
 
     private void drawCardAt(Graphics2D g2, PreviewEntry entry, AffineTransform tx, double distFromFront) {
@@ -398,17 +588,40 @@ public class CardPreviewOverlay extends JComponent {
     }
 
     // -------------------------------------------------------------------------
-    // Discover Main Card + Leveled Form + Generated Tokens from CardRegistry
+    // Discover Attached Equipment (LEFT) + Main Card + Leveled Form & Tokens (RIGHT)
     // -------------------------------------------------------------------------
-    private static List<PreviewEntry> buildEntries(CardDefinition mainCard, CardRegistry registry) {
+    private record BuiltEntries(List<PreviewEntry> entries, int mainCardIndex) {}
+
+    private static BuiltEntries buildEntries(
+            CardDefinition mainCard,
+            List<String> attachedEquipmentIds,
+            CardRegistry registry
+    ) {
         List<PreviewEntry> result = new ArrayList<>();
         Set<String> seenIds = new HashSet<>();
 
+        // 1. Place any attached equipment cards to the LEFT of the main card!
+        if (attachedEquipmentIds != null && registry != null) {
+            for (String eqId : attachedEquipmentIds) {
+                if (eqId == null || eqId.isBlank()) continue;
+                try {
+                    CardDefinition eqDef = registry.get(eqId);
+                    RenderedCard rc = renderSnapshot(eqDef);
+                    result.add(new PreviewEntry("EQUIPPED", eqDef, rc.snapshot(), rc.keywordHitboxes()));
+                } catch (NoSuchElementException ignored) {
+                }
+            }
+        }
+
+        // 2. Main card sits centered at mainCardIndex
+        int mainIdx = result.size();
         String mainRole = (mainCard instanceof ChampionDefinition c && c.getLevelUp() != null)
                 ? "LEVEL 1" : mainCard.getCardType().name();
-        result.add(new PreviewEntry(mainRole, mainCard, renderSnapshot(mainCard)));
+        RenderedCard mainRendered = renderSnapshot(mainCard);
+        result.add(new PreviewEntry(mainRole, mainCard, mainRendered.snapshot(), mainRendered.keywordHitboxes()));
         seenIds.add(mainCard.getId());
 
+        // 3. Leveled forms & generated tokens fan out to the RIGHT
         Deque<CardDefinition> queue = new ArrayDeque<>();
         queue.add(mainCard);
 
@@ -422,7 +635,7 @@ public class CardPreviewOverlay extends JComponent {
                 collectTokens(effect, registry, seenIds, result, queue);
             }
         }
-        return result;
+        return new BuiltEntries(result, mainIdx);
     }
 
     private static List<EffectSpec> extractAllEffects(CardDefinition card) {
@@ -449,7 +662,9 @@ public class CardPreviewOverlay extends JComponent {
             Deque<CardDefinition> queue
     ) {
         if (spec == null) return;
-        if ("CREATE_TOKEN".equals(spec.api()) && spec.defined() != null) {
+        if ("CREATE".equals(spec.api()) && spec.tokenId() != null && !spec.tokenId().isBlank()) {
+            tryAddRelated(spec.tokenId(), "TOKEN", registry, seenIds, result, queue);
+        } else if ("CREATE_TOKEN".equals(spec.api()) && spec.defined() != null) {
             tryAddRelated(spec.defined(), "TOKEN", registry, seenIds, result, queue);
         }
         collectTokens(spec.onSuccess(), registry, seenIds, result, queue);
@@ -468,13 +683,14 @@ public class CardPreviewOverlay extends JComponent {
         try {
             CardDefinition related = registry.get(cardId);
             seenIds.add(cardId);
-            result.add(new PreviewEntry(role, related, renderSnapshot(related)));
+            RenderedCard rc = renderSnapshot(related);
+            result.add(new PreviewEntry(role, related, rc.snapshot(), rc.keywordHitboxes()));
             queue.addLast(related);
         } catch (NoSuchElementException ignored) {
         }
     }
 
-    private static BufferedImage renderSnapshot(CardDefinition card) {
+    private static RenderedCard renderSnapshot(CardDefinition card) {
         int scale = 2; // 2x HiDPI supersampling for razor-sharp text & borders on Windows/Retina displays
         CardViewPanel view = new CardViewPanel(card);
         view.setSize(CARD_W, CARD_H);
@@ -488,6 +704,6 @@ public class CardPreviewOverlay extends JComponent {
         ig.scale(scale, scale);
         view.printAll(ig);
         ig.dispose();
-        return img;
+        return new RenderedCard(img, view.getLastKeywordHitboxes());
     }
 }
