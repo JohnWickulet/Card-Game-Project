@@ -1,0 +1,32 @@
+{
+  "id": "aragorn",
+  "name": "Aragorn",
+  "cardType": "CHAMPION",
+  "cost": 5,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/aragorn.png",
+  "text": "Allies have +1|+1.\nLevel Up: Round Start: You have 4+ allies.",
+  "power": 3,
+  "health": 4,
+  "keywords": [],
+  "auras": [
+    {
+      "affected": "UNIT.YOU_CTRL",
+      "powerBonus": 1,
+      "healthBonus": 1,
+      "grantedKeywords": [],
+      "description": "Allies have +1|+1."
+    }
+  ],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": {
+    "mode": "BOARD_COUNT",
+    "validCard": "UNIT.YOU_CTRL",
+    "threshold": 4,
+    "leveledFormId": "aragorn_king",
+    "boardOnly": true,
+    "levelUpPhase": "ROUND_START"
+  }
+}

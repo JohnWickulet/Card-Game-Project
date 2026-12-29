@@ -1,0 +1,15 @@
+{
+  "id": "sunwing_angel",
+  "name": "Sunwing Angel",
+  "cardType": "UNIT",
+  "cost": 4,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/sunwing_angel.png",
+  "text": "Flying, Lifelink.",
+  "power": 3,
+  "health": 4,
+  "keywords": ["FLYING", "LIFELINK"],
+  "triggers": [],
+  "activatedAbilities": []
+}

@@ -1,0 +1,20 @@
+{
+  "id": "war_drums",
+  "name": "War Drums",
+  "cardType": "EVENT",
+  "cost": 1,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/war_drums.png",
+  "text": "Target friendly unit gets +2|+0 until end of round.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "effects": [
+    {
+      "api": "BUFF",
+      "validTarget": "UNIT.YOU_CTRL",
+      "stat": "POWER",
+      "amount": 2,
+      "duration": "END_OF_ROUND"
+    }
+  ]
+}

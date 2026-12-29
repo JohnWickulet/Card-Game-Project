@@ -1,0 +1,28 @@
+{
+  "id": "high_sentinel_ascended",
+  "name": "High Sentinel, Bastion",
+  "cardType": "CHAMPION",
+  "cost": 5,
+  "aspects": ["BLUE"],
+  "collectible": false,
+  "image": "images/high_sentinel_ascended.png",
+  "text": "Guard, Reach, First Strike.\nRound Start: Heal High Sentinel for 2.",
+  "power": 5,
+  "health": 9,
+  "keywords": ["GUARD", "REACH", "FIRST_STRIKE"],
+  "triggers": [
+    {
+      "mode": "PHASE",
+      "phase": "ROUND_START",
+      "triggerZones": ["BOARD"],
+      "description": "Round Start: Heal High Sentinel for 2.",
+      "execute": {
+        "api": "HEAL",
+        "defined": "SELF",
+        "amount": 2
+      }
+    }
+  ],
+  "activatedAbilities": [],
+  "levelUp": null
+}

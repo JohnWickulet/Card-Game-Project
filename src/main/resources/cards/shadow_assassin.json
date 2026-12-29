@@ -1,0 +1,15 @@
+{
+  "id": "shadow_assassin",
+  "name": "Shadow Assassin",
+  "cardType": "UNIT",
+  "cost": 2,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/shadow_assassin.png",
+  "text": "Deathtouch.",
+  "power": 2,
+  "health": 2,
+  "keywords": ["DEATHTOUCH"],
+  "triggers": [],
+  "activatedAbilities": []
+}

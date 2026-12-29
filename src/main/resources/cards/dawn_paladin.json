@@ -1,0 +1,23 @@
+{
+  "id": "dawn_paladin",
+  "name": "Dawn Paladin",
+  "cardType": "CHAMPION",
+  "cost": 4,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/dawn_paladin.png",
+  "text": "Guard, Lifelink.\nLevel Up: 4 units have died.",
+  "power": 3,
+  "health": 5,
+  "keywords": ["GUARD", "LIFELINK"],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": {
+    "mode": "CHANGES_ZONE",
+    "origin": "BOARD",
+    "destination": "DISCARD",
+    "validCard": "UNIT",
+    "threshold": 4,
+    "leveledFormId": "dawn_paladin_ascended"
+  }
+}

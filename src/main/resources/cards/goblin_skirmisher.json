@@ -1,0 +1,15 @@
+{
+  "id": "goblin_skirmisher",
+  "name": "Goblin Skirmisher",
+  "cardType": "UNIT",
+  "cost": 1,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/goblin_skirmisher.png",
+  "text": "Haste.",
+  "power": 2,
+  "health": 1,
+  "keywords": ["HASTE"],
+  "triggers": [],
+  "activatedAbilities": []
+}

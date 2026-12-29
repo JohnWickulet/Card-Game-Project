@@ -1,0 +1,23 @@
+{
+  "id": "divine_light",
+  "name": "Divine Light",
+  "cardType": "EVENT",
+  "cost": 2,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/divine_light.png",
+  "text": "Heal target friendly unit for 4. Heal your player for 3.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "effects": [
+    {
+      "api": "HEAL",
+      "validTarget": "UNIT.YOU_CTRL",
+      "amount": 4,
+      "subAbility": {
+        "api": "HEAL",
+        "defined": "YOU",
+        "amount": 3
+      }
+    }
+  ]
+}

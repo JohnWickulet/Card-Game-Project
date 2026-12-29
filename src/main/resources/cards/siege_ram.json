@@ -1,0 +1,15 @@
+{
+  "id": "siege_ram",
+  "name": "Siege Ram",
+  "cardType": "UNIT",
+  "cost": 5,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/siege_ram.png",
+  "text": "Trample.",
+  "power": 6,
+  "health": 4,
+  "keywords": ["TRAMPLE"],
+  "triggers": [],
+  "activatedAbilities": []
+}

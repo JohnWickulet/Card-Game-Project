@@ -1,0 +1,20 @@
+{
+  "id": "flame_blade",
+  "name": "Flame Blade",
+  "cardType": "UPGRADE",
+  "cost": 2,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/flame_blade.png",
+  "text": "Attach to a friendly unit.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "modifiers": [
+    {
+      "stat": "POWER",
+      "value": 2,
+      "duration": "WHILE_ATTACHED"
+    }
+  ],
+  "grantedTriggers": [],
+  "grantedKeywords": ["FIRST_STRIKE"]
+}

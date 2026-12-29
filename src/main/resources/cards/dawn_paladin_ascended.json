@@ -1,0 +1,16 @@
+{
+  "id": "dawn_paladin_ascended",
+  "name": "Dawn Paladin, Radiant",
+  "cardType": "CHAMPION",
+  "cost": 4,
+  "aspects": ["WHITE"],
+  "collectible": false,
+  "image": "images/dawn_paladin_ascended.png",
+  "text": "Guard, Lifelink, Double Strike.",
+  "power": 5,
+  "health": 7,
+  "keywords": ["GUARD", "LIFELINK", "DOUBLE_STRIKE"],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": null
+}

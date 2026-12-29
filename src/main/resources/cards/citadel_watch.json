@@ -1,0 +1,15 @@
+{
+  "id": "citadel_watch",
+  "name": "Citadel Watch",
+  "cardType": "UNIT",
+  "cost": 1,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/citadel_watch.png",
+  "text": "Guard.",
+  "power": 1,
+  "health": 3,
+  "keywords": ["GUARD"],
+  "triggers": [],
+  "activatedAbilities": []
+}

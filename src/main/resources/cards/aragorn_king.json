@@ -1,0 +1,25 @@
+{
+  "id": "aragorn_king",
+  "name": "Aragorn, King of Gondor",
+  "cardType": "CHAMPION",
+  "cost": 5,
+  "aspects": ["WHITE"],
+  "collectible": false,
+  "image": "images/aragorn_king.png",
+  "text": "Allies have +2|+1 and Trample.",
+  "power": 4,
+  "health": 5,
+  "keywords": [],
+  "auras": [
+    {
+      "affected": "UNIT.YOU_CTRL",
+      "powerBonus": 2,
+      "healthBonus": 1,
+      "grantedKeywords": ["TRAMPLE"],
+      "description": "Allies have +2|+1 and Trample."
+    }
+  ],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": null
+}

@@ -1,0 +1,30 @@
+{
+  "id": "grave_titan",
+  "name": "Grave Titan",
+  "cardType": "UNIT",
+  "cost": 6,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/grave_titan.png",
+  "text": "Deathtouch, Trample.\nWhen Grave Titan enters the board, create a Goblin Token.",
+  "power": 5,
+  "health": 6,
+  "keywords": ["DEATHTOUCH", "TRAMPLE"],
+  "triggers": [
+    {
+      "mode": "CHANGES_ZONE",
+      "origin": "HAND",
+      "destination": "BOARD",
+      "validCard": "Card.Self",
+      "triggerZones": ["BOARD"],
+      "description": "When Grave Titan enters the board, create a Goblin Token.",
+      "execute": {
+        "api": "CREATE",
+        "defined": "YOU",
+        "tokenId": "goblin_token",
+        "amount": 1
+      }
+    }
+  ],
+  "activatedAbilities": []
+}

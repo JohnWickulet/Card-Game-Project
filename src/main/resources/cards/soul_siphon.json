@@ -1,0 +1,23 @@
+{
+  "id": "soul_siphon",
+  "name": "Soul Siphon",
+  "cardType": "EVENT",
+  "cost": 2,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/soul_siphon.png",
+  "text": "Deal 2 damage to target opposing unit. Heal your player for 2.",
+  "targetFilter": "UNIT.OPP_CTRL",
+  "effects": [
+    {
+      "api": "DEAL_DAMAGE",
+      "validTarget": "UNIT.OPP_CTRL",
+      "amount": 2,
+      "subAbility": {
+        "api": "HEAL",
+        "defined": "YOU",
+        "amount": 2
+      }
+    }
+  ]
+}

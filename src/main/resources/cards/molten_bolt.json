@@ -1,0 +1,18 @@
+{
+  "id": "molten_bolt",
+  "name": "Molten Bolt",
+  "cardType": "EVENT",
+  "cost": 3,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/molten_bolt.png",
+  "text": "Deal 4 damage to target unit or player.",
+  "targetFilter": "UNIT_OR_PLAYER",
+  "effects": [
+    {
+      "api": "DEAL_DAMAGE",
+      "validTarget": "UNIT_OR_PLAYER",
+      "amount": 4
+    }
+  ]
+}

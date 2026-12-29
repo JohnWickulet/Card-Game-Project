@@ -1,0 +1,15 @@
+{
+  "id": "frost_archer",
+  "name": "Frost Archer",
+  "cardType": "UNIT",
+  "cost": 2,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/frost_archer.png",
+  "text": "Reach.",
+  "power": 2,
+  "health": 3,
+  "keywords": ["REACH"],
+  "triggers": [],
+  "activatedAbilities": []
+}

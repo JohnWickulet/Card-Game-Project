@@ -1,0 +1,15 @@
+{
+  "id": "silver_lancer",
+  "name": "Silver Lancer",
+  "cardType": "UNIT",
+  "cost": 2,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/silver_lancer.png",
+  "text": "First Strike.",
+  "power": 2,
+  "health": 2,
+  "keywords": ["FIRST_STRIKE"],
+  "triggers": [],
+  "activatedAbilities": []
+}

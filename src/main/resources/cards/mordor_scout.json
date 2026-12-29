@@ -1,0 +1,15 @@
+{
+  "id": "mordor_scout",
+  "name": "Mordor Scout",
+  "cardType": "UNIT",
+  "cost": 1,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/mordor_scout.png",
+  "text": "Saboteur.",
+  "power": 1,
+  "health": 2,
+  "keywords": ["SABOTEUR"],
+  "triggers": [],
+  "activatedAbilities": []
+}

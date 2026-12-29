@@ -1,0 +1,15 @@
+{
+  "id": "cinder_hound",
+  "name": "Cinder Hound",
+  "cardType": "UNIT",
+  "cost": 2,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/cinder_hound.png",
+  "text": "First Strike.",
+  "power": 3,
+  "health": 2,
+  "keywords": ["FIRST_STRIKE"],
+  "triggers": [],
+  "activatedAbilities": []
+}

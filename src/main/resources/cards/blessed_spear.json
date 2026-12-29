@@ -1,0 +1,25 @@
+{
+  "id": "blessed_spear",
+  "name": "Blessed Spear",
+  "cardType": "UPGRADE",
+  "cost": 2,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/blessed_spear.png",
+  "text": "Attach to a friendly unit.",
+  "targetFilter": "UNIT.YOU_CTRL",
+  "modifiers": [
+    {
+      "stat": "POWER",
+      "value": 1,
+      "duration": "WHILE_ATTACHED"
+    },
+    {
+      "stat": "HEALTH",
+      "value": 2,
+      "duration": "WHILE_ATTACHED"
+    }
+  ],
+  "grantedTriggers": [],
+  "grantedKeywords": ["LIFELINK"]
+}

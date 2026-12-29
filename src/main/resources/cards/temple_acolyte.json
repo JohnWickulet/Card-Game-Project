@@ -1,0 +1,15 @@
+{
+  "id": "temple_acolyte",
+  "name": "Temple Acolyte",
+  "cardType": "UNIT",
+  "cost": 1,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/temple_acolyte.png",
+  "text": "Lifelink.",
+  "power": 1,
+  "health": 2,
+  "keywords": ["LIFELINK"],
+  "triggers": [],
+  "activatedAbilities": []
+}

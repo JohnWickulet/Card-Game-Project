@@ -1,0 +1,28 @@
+{
+  "id": "aegis_tower",
+  "name": "Aegis Tower",
+  "cardType": "ARTIFACT",
+  "cost": 3,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/aegis_tower.png",
+  "text": "Action (1, Exhaust): Target friendly unit gets +0|+2 until end of round.",
+  "triggers": [],
+  "activatedAbilities": [
+    {
+      "cost": {
+        "resources": 1,
+        "exhaust": true
+      },
+      "activationZones": ["BOARD"],
+      "description": "Target friendly unit gets +0|+2 until end of round.",
+      "execute": {
+        "api": "BUFF",
+        "validTarget": "UNIT.YOU_CTRL",
+        "stat": "HEALTH",
+        "amount": 2,
+        "duration": "END_OF_ROUND"
+      }
+    }
+  ]
+}

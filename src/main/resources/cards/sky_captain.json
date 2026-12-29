@@ -1,0 +1,15 @@
+{
+  "id": "sky_captain",
+  "name": "Sky Captain",
+  "cardType": "UNIT",
+  "cost": 3,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/sky_captain.png",
+  "text": "Flying, First Strike.",
+  "power": 2,
+  "health": 3,
+  "keywords": ["FLYING", "FIRST_STRIKE"],
+  "triggers": [],
+  "activatedAbilities": []
+}

@@ -1,0 +1,16 @@
+{
+  "id": "crimson_warlord_ascended",
+  "name": "Crimson Warlord, Unleashed",
+  "cardType": "CHAMPION",
+  "cost": 5,
+  "aspects": ["RED"],
+  "collectible": false,
+  "image": "images/crimson_warlord_ascended.png",
+  "text": "Haste, Double Strike, Trample.",
+  "power": 6,
+  "health": 7,
+  "keywords": ["HASTE", "DOUBLE_STRIKE", "TRAMPLE"],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": null
+}

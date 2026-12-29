@@ -1,0 +1,18 @@
+{
+  "id": "dark_pact",
+  "name": "Dark Pact",
+  "cardType": "EVENT",
+  "cost": 3,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/dark_pact.png",
+  "text": "Destroy target opposing unit.",
+  "targetFilter": "UNIT.OPP_CTRL",
+  "effects": [
+    {
+      "api": "DESTROY",
+      "validTarget": "UNIT.OPP_CTRL",
+      "amount": 1
+    }
+  ]
+}

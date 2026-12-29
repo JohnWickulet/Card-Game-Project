@@ -1,0 +1,23 @@
+{
+  "id": "high_sentinel",
+  "name": "High Sentinel",
+  "cardType": "CHAMPION",
+  "cost": 5,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/high_sentinel.png",
+  "text": "Guard, Reach.\nLevel Up: 5 friendly units have entered play.",
+  "power": 3,
+  "health": 6,
+  "keywords": ["GUARD", "REACH"],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": {
+    "mode": "CHANGES_ZONE",
+    "origin": "HAND",
+    "destination": "BOARD",
+    "validCard": "UNIT.YOU_CTRL",
+    "threshold": 5,
+    "leveledFormId": "high_sentinel_ascended"
+  }
+}

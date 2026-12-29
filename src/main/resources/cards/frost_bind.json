@@ -1,0 +1,18 @@
+{
+  "id": "frost_bind",
+  "name": "Frost Bind",
+  "cardType": "EVENT",
+  "cost": 1,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/frost_bind.png",
+  "text": "Tap target opposing unit.",
+  "targetFilter": "UNIT.OPP_CTRL",
+  "effects": [
+    {
+      "api": "TAP",
+      "validTarget": "UNIT.OPP_CTRL",
+      "amount": 1
+    }
+  ]
+}

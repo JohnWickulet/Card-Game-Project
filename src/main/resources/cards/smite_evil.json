@@ -1,0 +1,18 @@
+{
+  "id": "smite_evil",
+  "name": "Smite Evil",
+  "cardType": "EVENT",
+  "cost": 3,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/smite_evil.png",
+  "text": "Exile target opposing unit.",
+  "targetFilter": "UNIT.OPP_CTRL",
+  "effects": [
+    {
+      "api": "EXILE",
+      "validTarget": "UNIT.OPP_CTRL",
+      "amount": 1
+    }
+  ]
+}

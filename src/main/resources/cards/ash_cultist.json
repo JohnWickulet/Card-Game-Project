@@ -1,0 +1,29 @@
+{
+  "id": "ash_cultist",
+  "name": "Ash Cultist",
+  "cardType": "UNIT",
+  "cost": 2,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/ash_cultist.png",
+  "text": "When Ash Cultist dies, deal 2 damage to each opposing player.",
+  "power": 2,
+  "health": 2,
+  "keywords": [],
+  "triggers": [
+    {
+      "mode": "CHANGES_ZONE",
+      "origin": "BOARD",
+      "destination": "DISCARD",
+      "validCard": "Card.Self",
+      "triggerZones": ["BOARD"],
+      "description": "When Ash Cultist dies, deal 2 damage to each opposing player.",
+      "execute": {
+        "api": "DEAL_DAMAGE",
+        "defined": "ALL_OPPONENTS",
+        "amount": 2
+      }
+    }
+  ],
+  "activatedAbilities": []
+}

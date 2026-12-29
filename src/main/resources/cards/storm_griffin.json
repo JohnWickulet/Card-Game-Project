@@ -1,0 +1,15 @@
+{
+  "id": "storm_griffin",
+  "name": "Storm Griffin",
+  "cardType": "UNIT",
+  "cost": 3,
+  "aspects": ["BLUE"],
+  "collectible": true,
+  "image": "images/storm_griffin.png",
+  "text": "Flying.",
+  "power": 3,
+  "health": 3,
+  "keywords": ["FLYING"],
+  "triggers": [],
+  "activatedAbilities": []
+}

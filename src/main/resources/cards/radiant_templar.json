@@ -1,0 +1,15 @@
+{
+  "id": "radiant_templar",
+  "name": "Radiant Templar",
+  "cardType": "UNIT",
+  "cost": 5,
+  "aspects": ["WHITE"],
+  "collectible": true,
+  "image": "images/radiant_templar.png",
+  "text": "Guard, Lifelink.",
+  "power": 4,
+  "health": 6,
+  "keywords": ["GUARD", "LIFELINK"],
+  "triggers": [],
+  "activatedAbilities": []
+}

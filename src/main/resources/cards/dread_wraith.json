@@ -1,0 +1,15 @@
+{
+  "id": "dread_wraith",
+  "name": "Dread Wraith",
+  "cardType": "UNIT",
+  "cost": 3,
+  "aspects": ["BLACK"],
+  "collectible": true,
+  "image": "images/dread_wraith.png",
+  "text": "Flying, Lifelink.",
+  "power": 3,
+  "health": 2,
+  "keywords": ["FLYING", "LIFELINK"],
+  "triggers": [],
+  "activatedAbilities": []
+}

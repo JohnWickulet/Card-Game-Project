@@ -1,0 +1,23 @@
+{
+  "id": "crimson_warlord",
+  "name": "Crimson Warlord",
+  "cardType": "CHAMPION",
+  "cost": 5,
+  "aspects": ["RED"],
+  "collectible": true,
+  "image": "images/crimson_warlord.png",
+  "text": "Haste, First Strike.\nLevel Up: 6 units have died.",
+  "power": 4,
+  "health": 5,
+  "keywords": ["HASTE", "FIRST_STRIKE"],
+  "triggers": [],
+  "activatedAbilities": [],
+  "levelUp": {
+    "mode": "CHANGES_ZONE",
+    "origin": "BOARD",
+    "destination": "DISCARD",
+    "validCard": "UNIT",
+    "threshold": 6,
+    "leveledFormId": "crimson_warlord_ascended"
+  }
+}
