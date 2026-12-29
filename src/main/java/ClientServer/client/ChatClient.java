@@ -60,7 +60,7 @@ public class ChatClient extends AbstractClient
   public void handleMessageFromServer(Object msg) 
   {
     String text = msg.toString();
-    if (text.startsWith("#STATE ") || text.startsWith("#PROMPT ")) {
+    if (text.startsWith("#STATE ") || text.startsWith("#PROMPT ") || text.startsWith("#ATTACK ")) {
         return; // structured snapshots for GUI clients; keep console chat readable
     }
     clientUI.display(text);

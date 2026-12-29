@@ -30,6 +30,8 @@ public class DeckBoxPanel extends JPanel {
     private final DeckData deck;
     private final CardDefinition coverCard;
     private boolean hovered = false;
+    private boolean selected = false;
+    private boolean dimmed = false;
 
     public DeckBoxPanel(DeckData deck, CardDefinition coverCard, Runnable onClick) {
         this.deck = Objects.requireNonNull(deck);
@@ -37,7 +39,9 @@ public class DeckBoxPanel extends JPanel {
 
         setOpaque(false);
         setPreferredSize(new Dimension(210, 345));
-        setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        if (onClick != null) {
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
 
         addMouseListener(new MouseAdapter() {
             @Override
@@ -49,8 +53,10 @@ public class DeckBoxPanel extends JPanel {
 
             @Override
             public void mouseEntered(MouseEvent e) {
-                hovered = true;
-                repaint();
+                if (onClick != null) {
+                    hovered = true;
+                    repaint();
+                }
             }
 
             @Override
@@ -59,6 +65,24 @@ public class DeckBoxPanel extends JPanel {
                 repaint();
             }
         });
+    }
+
+    public DeckData getDeck() {
+        return deck;
+    }
+
+    public void setSelected(boolean selected) {
+        if (this.selected != selected) {
+            this.selected = selected;
+            repaint();
+        }
+    }
+
+    public void setDimmed(boolean dimmed) {
+        if (this.dimmed != dimmed) {
+            this.dimmed = dimmed;
+            repaint();
+        }
     }
 
     @Override
@@ -79,17 +103,23 @@ public class DeckBoxPanel extends JPanel {
         int boxW = w - 12;
         int boxH = h - nameAreaH - boxY - 4;
 
-        // 1. Soft drop shadow behind deck box
+        // 1. Soft drop shadow (and golden selection glow) behind deck box
         Shape outerFrame = buildDeckBoxShape(boxX, boxY, boxW, boxH);
-        g2.setColor(new Color(0, 0, 0, hovered ? 160 : 115));
+        if (selected) {
+            g2.setColor(new Color(250, 204, 21, 75));
+            g2.setStroke(new BasicStroke(7f));
+            g2.draw(outerFrame);
+        }
+        g2.setColor(new Color(0, 0, 0, (hovered || selected) ? 165 : 115));
         g2.translate(0, 5);
         g2.fill(outerFrame);
         g2.translate(0, -5);
 
         // 2. Metallic gold outer rim
-        Color goldTop = hovered ? new Color(253, 224, 71) : new Color(217, 173, 82);
-        Color goldMid = hovered ? new Color(234, 179, 8)  : new Color(161, 118, 44);
-        Color goldBot = hovered ? new Color(250, 204, 21) : new Color(196, 152, 68);
+        boolean lit = hovered || selected;
+        Color goldTop = lit ? new Color(253, 224, 71) : new Color(217, 173, 82);
+        Color goldMid = lit ? new Color(234, 179, 8)  : new Color(161, 118, 44);
+        Color goldBot = lit ? new Color(250, 204, 21) : new Color(196, 152, 68);
         g2.setPaint(new LinearGradientPaint(boxX, boxY, boxX + boxW, boxY + boxH,
                 new float[]{0f, 0.5f, 1f}, new Color[]{goldTop, goldMid, goldBot}));
         g2.fill(outerFrame);
@@ -125,10 +155,16 @@ public class DeckBoxPanel extends JPanel {
         g2.setStroke(new BasicStroke(2f));
         g2.draw(artClip);
 
-        // Subtle hover sheen on outer frame
-        g2.setColor(hovered ? new Color(254, 240, 138) : new Color(92, 64, 20));
-        g2.setStroke(new BasicStroke(hovered ? 2.2f : 1.4f));
+        // Subtle hover/selected sheen on outer frame
+        g2.setColor(lit ? new Color(254, 240, 138) : new Color(92, 64, 20));
+        g2.setStroke(new BasicStroke(lit ? 2.4f : 1.4f));
         g2.draw(outerFrame);
+
+        // Subtle dimming veil for unselected decks when a deck is active in Play tab
+        if (dimmed && !hovered && !selected) {
+            g2.setColor(new Color(12, 10, 16, 110));
+            g2.fill(outerFrame);
+        }
 
         // 5. Circular Aspect Medallions resting across the bottom edge of the deck box
         List<Aspect> aspects = deck.aspects().stream().sorted().toList();
@@ -146,8 +182,8 @@ public class DeckBoxPanel extends JPanel {
 
         // 6. Deck Name centered underneath the deck box (warm LoR cream/gold text)
         int nameY = boxY + boxH + 4;
-        g2.setFont(new Font("SansSerif", Font.BOLD, 16));
-        g2.setColor(hovered ? Color.WHITE : new Color(226, 214, 190));
+        g2.setFont(new Font("SansSerif", Font.BOLD, 15));
+        g2.setColor(lit ? Color.WHITE : (dimmed ? new Color(175, 166, 150) : new Color(226, 214, 190)));
         drawCenteredEllipsized(g2, deck.name(), 6, nameY, w - 12, 24);
 
         g2.dispose();

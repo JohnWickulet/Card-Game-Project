@@ -30,6 +30,8 @@ public class UnitInstance extends PermanentInstance {
                 addKeyword(keyword);
             }
         }
+        // Units enter play exhausted unless they have Haste.
+        this.isTapped = !hasKeyword(Keywords.HASTE);
     }
 
     @Override

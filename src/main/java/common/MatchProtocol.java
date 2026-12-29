@@ -16,6 +16,7 @@ public final class MatchProtocol {
 
     public static final String STATE_PREFIX  = "#STATE ";
     public static final String PROMPT_PREFIX = "#PROMPT ";
+    public static final String ATTACK_PREFIX = "#ATTACK ";
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -166,6 +167,38 @@ public final class MatchProtocol {
             String ownerUsername,
             Integer handIndex
     ) {}
+
+    /**
+     * Broadcast whenever a unit executes an attack so clients can animate
+     * the attacker lunging into the defending unit or player.
+     */
+    public record AttackEventSnapshot(
+            int attackerInstanceId,
+            String attackerOwner,
+            Integer defenderInstanceId,
+            String defenderOwner,
+            int damageToDefender,
+            int damageToAttacker
+    ) {}
+
+    public static String encodeAttack(AttackEventSnapshot event) {
+        try {
+            return ATTACK_PREFIX + MAPPER.writeValueAsString(event);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize AttackEventSnapshot", e);
+        }
+    }
+
+    public static AttackEventSnapshot decodeAttack(String message) {
+        if (message == null || !message.startsWith(ATTACK_PREFIX)) {
+            return null;
+        }
+        try {
+            return MAPPER.readValue(message.substring(ATTACK_PREFIX.length()), AttackEventSnapshot.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Invalid #ATTACK JSON payload: " + e.getMessage(), e);
+        }
+    }
 
     public static String encodeState(MatchStateSnapshot snapshot) {
         try {

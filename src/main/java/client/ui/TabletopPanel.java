@@ -4,6 +4,7 @@ import Model.*;
 import client.api.BoardCardView;
 import client.api.MatchView;
 import client.api.PlayerBoardView;
+import common.MatchProtocol;
 import common.MatchProtocol.MatchPromptSnapshot;
 import common.MatchProtocol.PromptOption;
 
@@ -31,6 +32,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -81,8 +83,6 @@ public class TabletopPanel extends JPanel {
     private static final int SELF_HUD_W     = 292;
     private static final int SELF_HUD_H     = 148;
     private static final int HAND_LAYER_H   = 320;
-    private static final int STACK_OPEN_W   = 176;
-    private static final int STACK_CLOSED_W = 24;
 
     private static final Map<String, BufferedImage> ART_CACHE = new HashMap<>();
 
@@ -142,7 +142,6 @@ public class TabletopPanel extends JPanel {
     }
 
     private MatchView currentView;
-    private boolean stackExpanded = false;
 
     // Tracked clickable board targets + active drag/target-confirmation state
     private final List<TrackedTile> trackedTiles = new ArrayList<>();
@@ -159,9 +158,6 @@ public class TabletopPanel extends JPanel {
     private JLayeredPane boardLayeredPane;
     private PlaymatPanel playmatPanel;
     private JPanel opponentsGridPanel;
-    private JPanel stackPanel;
-    private JPanel stackContentPanel;
-    private JLabel stackToggleHandle;
     private JPanel myArtifactsRow;
     private JPanel myUnitsRow;
     private SelfHudCard selfHudCard;
@@ -222,11 +218,7 @@ public class TabletopPanel extends JPanel {
         opponentsGridPanel.setPreferredSize(new Dimension(0, 232));
         playmatPanel.add(opponentsGridPanel, BorderLayout.NORTH);
 
-        // 2. Middle: Collapsible STACK panel (West) + Your Unified Battlefield (Center)
-        JPanel middleRow = new JPanel(new BorderLayout(0, 0));
-        middleRow.setOpaque(false);
-        middleRow.add(buildStackDrawer(), BorderLayout.WEST);
-
+        // 2. Middle: Your Unified Battlefield
         JPanel myBattlefield = new JPanel(new BorderLayout(16, 0));
         myBattlefield.setOpaque(false);
         myBattlefield.setBorder(new EmptyBorder(14, 16, 10, 16));
@@ -235,8 +227,7 @@ public class TabletopPanel extends JPanel {
         myUnitsRow = createTransparentCardRow();
         myBattlefield.add(wrapSeamlessStrip(myArtifactsRow), BorderLayout.WEST);
         myBattlefield.add(wrapSeamlessStrip(myUnitsRow), BorderLayout.CENTER);
-        middleRow.add(myBattlefield, BorderLayout.CENTER);
-        playmatPanel.add(middleRow, BorderLayout.CENTER);
+        playmatPanel.add(myBattlefield, BorderLayout.CENTER);
 
         // 3. Bottom Strip: Hero Portrait HUD (West) + spacer for Floating Hand Tray
         JPanel bottomBar = new JPanel(new BorderLayout(12, 0));
@@ -348,73 +339,6 @@ public class TabletopPanel extends JPanel {
 
         matchResultOverlay.setBounds(0, 0, w, h);
         dragAndTargetOverlay.setBounds(0, 0, w, h);
-    }
-
-    private JPanel buildStackDrawer() {
-        stackPanel = new JPanel(new BorderLayout(0, 0)) {
-            @Override
-            protected void paintComponent(Graphics g) {
-                Graphics2D g2 = (Graphics2D) g.create();
-                g2.setColor(new Color(13, 15, 24, 220));
-                g2.fillRect(0, 0, getWidth(), getHeight());
-                g2.dispose();
-                super.paintComponent(g);
-            }
-        };
-        stackPanel.setOpaque(false);
-        stackPanel.setBorder(new MatteBorder(1, 0, 1, 1, BORDER_HAIRLINE));
-
-        stackContentPanel = new JPanel(new BorderLayout(0, 6));
-        stackContentPanel.setOpaque(false);
-        stackContentPanel.setBorder(new EmptyBorder(8, 10, 8, 6));
-
-        JLabel stackTitle = new JLabel("STACK");
-        stackTitle.setFont(new Font("SansSerif", Font.BOLD, 11));
-        stackTitle.setForeground(TEXT_GOLD_SOFT);
-        stackTitle.setBorder(new CompoundBorder(
-                new MatteBorder(0, 0, 1, 0, BORDER_HAIRLINE),
-                new EmptyBorder(0, 0, 6, 0)
-        ));
-        stackContentPanel.add(stackTitle, BorderLayout.NORTH);
-
-        JLabel emptyStack = new JLabel("<html><i style='color:#6b7280'>No pending effects</i></html>");
-        emptyStack.setFont(new Font("SansSerif", Font.PLAIN, 11));
-        emptyStack.setVerticalAlignment(SwingConstants.TOP);
-        stackContentPanel.add(emptyStack, BorderLayout.CENTER);
-
-        // Right-edge bronze diamond toggle handle (matches reference screenshot!)
-        stackToggleHandle = new JLabel("◆", SwingConstants.CENTER);
-        stackToggleHandle.setFont(new Font("SansSerif", Font.PLAIN, 10));
-        stackToggleHandle.setForeground(TEXT_GOLD_SOFT);
-        stackToggleHandle.setPreferredSize(new Dimension(STACK_CLOSED_W, 0));
-        stackToggleHandle.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        stackToggleHandle.setToolTipText("Toggle Stack / Active Effects panel");
-        stackToggleHandle.addMouseListener(new MouseAdapter() {
-            @Override
-            public void mousePressed(MouseEvent e) {
-                if (SwingUtilities.isLeftMouseButton(e)) {
-                    stackExpanded = !stackExpanded;
-                    applyStackDrawerState();
-                }
-            }
-            @Override
-            public void mouseEntered(MouseEvent e) { stackToggleHandle.setForeground(GLOW_CYAN); }
-            @Override
-            public void mouseExited(MouseEvent e)  { stackToggleHandle.setForeground(TEXT_GOLD_SOFT); }
-        });
-
-        stackPanel.add(stackContentPanel, BorderLayout.CENTER);
-        stackPanel.add(stackToggleHandle, BorderLayout.EAST);
-        applyStackDrawerState();
-        return stackPanel;
-    }
-
-    private void applyStackDrawerState() {
-        stackContentPanel.setVisible(stackExpanded);
-        stackPanel.setPreferredSize(new Dimension(stackExpanded ? STACK_OPEN_W : STACK_CLOSED_W, 0));
-        stackToggleHandle.setText(stackExpanded ? "◂" : "◆");
-        stackPanel.revalidate();
-        stackPanel.repaint();
     }
 
     // =========================================================================
@@ -672,9 +596,11 @@ public class TabletopPanel extends JPanel {
             passButton.setEnabled(view.isMyTurn());
             passButton.setText(view.isMyTurn() ? "Pass Turn" : "Waiting for " + view.actingPlayer() + "...");
 
-            boolean initAvailable = view.isMyTurn() && !hasInit;
+            boolean initTaken = view.initiativeHolder() != null && !view.initiativeHolder().isBlank();
+            boolean initAvailable = view.isMyTurn() && !initTaken;
             initiativeButton.setEnabled(initAvailable);
-            initiativeButton.setText(hasInit ? "★  Initiative Held" : "★  Take Initiative");
+            initiativeButton.setText(hasInit ? "★  Initiative Held"
+                    : (initTaken ? "★  Init: " + view.initiativeHolder() : "★  Take Initiative"));
         }
 
         // 7. Bottom-Right 4 Zone Tiles
@@ -1511,6 +1437,72 @@ public class TabletopPanel extends JPanel {
     }
 
     /**
+     * Plays a 60 FPS attack lunge + impact slash + floating damage animation
+     * from the attacking unit to the defending unit or player HUD.
+     */
+    public void playAttackAnimation(MatchProtocol.AttackEventSnapshot attack) {
+        if (attack == null) return;
+        Runnable run = () -> {
+            TrackedTile atkTracked = findTrackedTileById(attack.attackerInstanceId());
+            JComponent atkComp = (atkTracked != null) ? atkTracked.tile()
+                    : findPlayerComponentIgnoreCase(attack.attackerOwner());
+            JComponent defComp = (attack.defenderInstanceId() != null)
+                    ? Optional.ofNullable(findTrackedTileById(attack.defenderInstanceId()))
+                            .map(t -> (JComponent) t.tile())
+                            .orElseGet(() -> findPlayerComponentIgnoreCase(attack.defenderOwner()))
+                    : findPlayerComponentIgnoreCase(attack.defenderOwner());
+
+            if (atkComp == null || defComp == null || !atkComp.isShowing() || !defComp.isShowing()) {
+                return;
+            }
+
+            Point startCenter = SwingUtilities.convertPoint(
+                    atkComp, atkComp.getWidth() / 2, atkComp.getHeight() / 2, dragAndTargetOverlay);
+            Point endCenter = SwingUtilities.convertPoint(
+                    defComp, defComp.getWidth() / 2, defComp.getHeight() / 2, dragAndTargetOverlay);
+
+            int tileW = atkTracked != null ? atkTracked.tile().getWidth() : 104;
+            int tileH = atkTracked != null ? atkTracked.tile().getHeight() : 96;
+            BufferedImage snap = null;
+            if (atkTracked != null && tileW > 0 && tileH > 0) {
+                int scale = 2;
+                snap = new BufferedImage(tileW * scale, tileH * scale, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D ig = snap.createGraphics();
+                ig.scale(scale, scale);
+                atkTracked.tile().printAll(ig);
+                ig.dispose();
+            }
+
+            dragAndTargetOverlay.spawnAttackLunge(
+                    startCenter,
+                    endCenter,
+                    tileW,
+                    tileH,
+                    snap,
+                    attack.damageToDefender(),
+                    attack.damageToAttacker()
+            );
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            run.run();
+        } else {
+            SwingUtilities.invokeLater(run);
+        }
+    }
+
+    private JComponent findPlayerComponentIgnoreCase(String username) {
+        if (username == null) return null;
+        JComponent exact = playerTargetComponents.get(username);
+        if (exact != null) return exact;
+        for (Map.Entry<String, JComponent> entry : playerTargetComponents.entrySet()) {
+            if (username.equalsIgnoreCase(entry.getKey())) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
      * Displays an interactive UI prompt pushed by MatchManager (#PROMPT <json>).
      */
     public void showServerPrompt(MatchPromptSnapshot prompt) {
@@ -1890,11 +1882,14 @@ public class TabletopPanel extends JPanel {
     private void onBoardTileClicked(TrackedTile tracked) {
         if (tracked == null) return;
 
-        // If NOT currently picking a target, clicking your own permanent opens Attack / Ability controls!
+        // If NOT currently picking a target, clicking your own permanent enters attack directly
+        // if it has no usable activated abilities, or opens Attack / Ability controls when both apply!
         if (pendingTargetPlay == null) {
             if (tracked.friendly() && currentView != null && currentView.isMyTurn() && !serverPromptContainer.isVisible()) {
                 BoardCardView bc = tracked.tile().getBoardCard();
-                if (bc.canAttack() || bc.hasUsableAbility()) {
+                if (bc.canAttack() && !bc.hasUsableAbility()) {
+                    enterAttackTargetingMode(bc);
+                } else if (bc.canAttack() || bc.hasUsableAbility()) {
                     showFriendlyPermanentActions(bc);
                 }
             }
@@ -2791,9 +2786,36 @@ public class TabletopPanel extends JPanel {
             }
         }
 
+        private static final class AttackLungeEffect {
+            final Point start;
+            final Point end;
+            final int w;
+            final int h;
+            final BufferedImage snapshot;
+            final int damageToDefender;
+            final int damageToAttacker;
+            final long startNanos;
+            final double durationMs;
+            boolean impactFired = false;
+
+            AttackLungeEffect(Point start, Point end, int w, int h, BufferedImage snapshot,
+                              int damageToDefender, int damageToAttacker, long startNanos, double durationMs) {
+                this.start = start;
+                this.end = end;
+                this.w = w;
+                this.h = h;
+                this.snapshot = snapshot;
+                this.damageToDefender = damageToDefender;
+                this.damageToAttacker = damageToAttacker;
+                this.startNanos = startNanos;
+                this.durationMs = durationMs;
+            }
+        }
+
         private final List<ShockwaveEffect> shockwaves = new ArrayList<>();
         private final List<CastFlightEffect> castFlights = new ArrayList<>();
         private final List<LevelUpFlipEffect> levelUpFlips = new ArrayList<>();
+        private final List<AttackLungeEffect> attackLunges = new ArrayList<>();
         private final javax.swing.Timer effectTimer;
 
         private String toastMessage = null;
@@ -2822,6 +2844,24 @@ public class TabletopPanel extends JPanel {
             if (start == null || end == null) return;
             Color fxColor = pickCastColor(card);
             castFlights.add(new CastFlightEffect(snapshot, start, end, fxColor, System.nanoTime(), 440.0));
+            if (!effectTimer.isRunning()) effectTimer.start();
+            repaint();
+        }
+
+        void spawnAttackLunge(
+                Point start,
+                Point end,
+                int tileW,
+                int tileH,
+                BufferedImage snapshot,
+                int damageToDefender,
+                int damageToAttacker
+        ) {
+            if (start == null || end == null) return;
+            attackLunges.add(new AttackLungeEffect(
+                    start, end, Math.max(48, tileW), Math.max(48, tileH), snapshot,
+                    damageToDefender, damageToAttacker, System.nanoTime(), 520.0
+            ));
             if (!effectTimer.isRunning()) effectTimer.start();
             repaint();
         }
@@ -2892,7 +2932,18 @@ public class TabletopPanel extends JPanel {
                 }
                 return false;
             });
-            if (shockwaves.isEmpty() && castFlights.isEmpty() && levelUpFlips.isEmpty()) {
+            attackLunges.removeIf(atk -> {
+                double t = (now - atk.startNanos) / 1_000_000.0 / atk.durationMs;
+                if (!atk.impactFired && t >= 0.46) {
+                    atk.impactFired = true;
+                    shockwaves.add(new ShockwaveEffect(atk.end, 114, 114, new Color(248, 113, 113), now, 340.0));
+                    if (atk.damageToAttacker > 0) {
+                        shockwaves.add(new ShockwaveEffect(atk.start, 86, 86, new Color(251, 146, 60), now, 300.0));
+                    }
+                }
+                return t >= 1.0;
+            });
+            if (shockwaves.isEmpty() && castFlights.isEmpty() && levelUpFlips.isEmpty() && attackLunges.isEmpty()) {
                 effectTimer.stop();
             }
             repaint();
@@ -3147,6 +3198,116 @@ public class TabletopPanel extends JPanel {
                 }
             }
 
+            // 4c. Unit Attack Lunge + Impact Slash + Floating Damage Badges!
+            for (AttackLungeEffect atk : attackLunges) {
+                double t = Math.min(1.0, (now - atk.startNanos) / 1_000_000.0 / atk.durationMs);
+                double dx = atk.end.x - atk.start.x;
+                double dy = atk.end.y - atk.start.y;
+                double dist = Math.hypot(dx, dy);
+                double ux = dist > 1e-3 ? dx / dist : 0.0;
+                double uy = dist > 1e-3 ? dy / dist : -1.0;
+
+                double curX;
+                double curY;
+                double scale;
+                double tiltDeg;
+                float cardAlpha = 1.0f;
+
+                if (t < 0.20) {
+                    // Wind-up pull back
+                    double p = t / 0.20;
+                    double ease = 1.0 - Math.pow(1.0 - p, 2.0);
+                    curX = atk.start.x - ux * 16.0 * ease;
+                    curY = atk.start.y - uy * 16.0 * ease;
+                    scale = 1.0 + 0.14 * ease;
+                    tiltDeg = -6.0 * ease * (ux >= 0 ? 1.0 : -1.0);
+                } else if (t < 0.46) {
+                    // Fast strike lunge straight into target
+                    double p = (t - 0.20) / 0.26;
+                    double ease = p * p;
+                    double pullX = atk.start.x - ux * 16.0;
+                    double pullY = atk.start.y - uy * 16.0;
+                    double hitX = atk.end.x - ux * 18.0;
+                    double hitY = atk.end.y - uy * 18.0;
+                    curX = pullX + (hitX - pullX) * ease;
+                    curY = pullY + (hitY - pullY) * ease;
+                    scale = 1.14 + 0.08 * ease;
+                    tiltDeg = (-6.0 + 16.0 * ease) * (ux >= 0 ? 1.0 : -1.0);
+
+                    // Fiery crimson-gold motion streak behind lunging attacker
+                    g2.setColor(new Color(248, 113, 113, (int) Math.round(135 * p)));
+                    g2.setStroke(new BasicStroke(9f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.drawLine(atk.start.x, atk.start.y, (int) curX, (int) curY);
+                    g2.setColor(new Color(253, 224, 71, (int) Math.round(180 * p)));
+                    g2.setStroke(new BasicStroke(3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.drawLine(atk.start.x, atk.start.y, (int) curX, (int) curY);
+                } else {
+                    // Recoil back to origin while fading smoothly back into the real tile
+                    double p = (t - 0.46) / 0.54;
+                    double ease = 1.0 - Math.pow(1.0 - p, 3.0);
+                    double hitX = atk.end.x - ux * 18.0;
+                    double hitY = atk.end.y - uy * 18.0;
+                    curX = hitX + (atk.start.x - hitX) * ease;
+                    curY = hitY + (atk.start.y - hitY) * ease;
+                    scale = 1.22 - 0.22 * ease;
+                    tiltDeg = (10.0 * (1.0 - ease)) * (ux >= 0 ? 1.0 : -1.0);
+                    cardAlpha = (float) Math.max(0.0, 1.0 - Math.max(0.0, (p - 0.55) / 0.45));
+                }
+
+                // Draw lunging card snapshot
+                if (cardAlpha > 0.02f) {
+                    Graphics2D cg = (Graphics2D) g2.create();
+                    cg.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, cardAlpha));
+                    cg.translate(curX, curY);
+                    cg.rotate(Math.toRadians(tiltDeg));
+                    cg.scale(scale, scale);
+
+                    // Crimson combat glow around lunging attacker
+                    cg.setColor(new Color(239, 68, 68, 130));
+                    cg.setStroke(new BasicStroke(6f));
+                    cg.draw(new RoundRectangle2D.Float(-atk.w / 2f, -atk.h / 2f, atk.w, atk.h, 12, 12));
+                    if (atk.snapshot != null) {
+                        cg.drawImage(atk.snapshot, -atk.w / 2, -atk.h / 2, atk.w, atk.h, null);
+                    } else {
+                        cg.setColor(new Color(220, 38, 38, 220));
+                        cg.fillOval(-22, -22, 44, 44);
+                    }
+                    cg.dispose();
+                }
+
+                // Diagonal glowing impact cross-slash at target (t = 0.46 .. 0.76)
+                if (t >= 0.46 && t <= 0.76) {
+                    double sp = (t - 0.46) / 0.30;
+                    float sAlpha = (float) Math.max(0.0, 1.0 - sp);
+                    int r = (int) Math.round(36 + 18 * sp);
+                    int ex = atk.end.x;
+                    int ey = atk.end.y;
+
+                    g2.setColor(new Color(239, 68, 68, Math.round(210 * sAlpha)));
+                    g2.setStroke(new BasicStroke(8f * sAlpha + 2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.drawLine(ex - r, ey - r, ex + r, ey + r);
+                    g2.drawLine(ex + r, ey - r, ex - r, ey + r);
+
+                    g2.setColor(new Color(255, 255, 255, Math.round(240 * sAlpha)));
+                    g2.setStroke(new BasicStroke(3f * sAlpha + 1f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g2.drawLine(ex - r, ey - r, ex + r, ey + r);
+                    g2.drawLine(ex + r, ey - r, ex - r, ey + r);
+                }
+
+                // Rising floating damage badges after impact (t = 0.46 .. 1.0)
+                if (t >= 0.46) {
+                    double dp = (t - 0.46) / 0.54;
+                    float dAlpha = (float) (dp < 0.65 ? 1.0 : Math.max(0.0, 1.0 - (dp - 0.65) / 0.35));
+                    int rise = (int) Math.round(44 * (1.0 - Math.pow(1.0 - dp, 2.0)));
+                    if (atk.damageToDefender > 0) {
+                        drawDamagePopup(g2, "-" + atk.damageToDefender, atk.end.x, atk.end.y - 12 - rise, dAlpha);
+                    }
+                    if (atk.damageToAttacker > 0) {
+                        drawDamagePopup(g2, "-" + atk.damageToAttacker, atk.start.x, atk.start.y - 12 - rise, dAlpha);
+                    }
+                }
+            }
+
             // 5. Auto-fading Toast Banner
             if (toastMessage != null && !toastMessage.isBlank()) {
                 int ty = h - SELF_HUD_H - 34;
@@ -3190,6 +3351,28 @@ public class TabletopPanel extends JPanel {
             g2.setColor(new Color(coreColor.getRed(), coreColor.getGreen(), coreColor.getBlue(), 185));
             g2.setStroke(new BasicStroke(2f));
             g2.drawOval(x2 - 12, y2 - 12, 24, 24);
+        }
+
+        private void drawDamagePopup(Graphics2D g2, String text, int centerX, int centerY, float alpha) {
+            if (alpha <= 0.02f) return;
+            Graphics2D dg = (Graphics2D) g2.create();
+            dg.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
+            dg.setFont(new Font("SansSerif", Font.BOLD, 24));
+            FontMetrics fm = dg.getFontMetrics();
+            int tw = fm.stringWidth(text);
+            int tx = centerX - tw / 2;
+            int ty = centerY + fm.getAscent() / 2;
+
+            // Bold dark shadow/outline for instant readability over any card art
+            dg.setColor(new Color(10, 10, 16, 235));
+            for (int ox = -2; ox <= 2; ox++) {
+                for (int oy = -2; oy <= 2; oy++) {
+                    if (ox != 0 || oy != 0) dg.drawString(text, tx + ox, ty + oy);
+                }
+            }
+            dg.setColor(new Color(248, 113, 113));
+            dg.drawString(text, tx, ty);
+            dg.dispose();
         }
 
         private void drawFloatingPill(Graphics2D g2, String text, int centerX, int centerY, Color borderColor) {

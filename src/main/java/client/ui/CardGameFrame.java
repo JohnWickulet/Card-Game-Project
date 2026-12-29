@@ -4,6 +4,7 @@ import Model.CardRegistry;
 import client.api.DeckData;
 import client.api.DirectDbGameBackend;
 import client.api.GameClientBackend;
+import client.api.LocalBotMatchSession;
 import client.api.LocalDemoMatch;
 import client.api.OcsfMatchSession;
 import client.api.PlayerProfile;
@@ -100,19 +101,50 @@ public class CardGameFrame extends JFrame {
         tabletopHolder.removeAll();
 
         final TabletopPanel[] panelRef = new TabletopPanel[1];
-        LocalDemoMatch session = new LocalDemoMatch(
-                myName,
-                deck,
-                opponentNames,
-                registry,
-                view -> {
-                    if (panelRef[0] != null) panelRef[0].updateView(view);
-                },
-                () -> showMainMenu(MainMenuPanel.TAB_PLAY)
-        );
-        TabletopPanel panel = new TabletopPanel(registry, session);
-        panelRef[0] = panel;
-        session.pushState();
+        TabletopPanel panel;
+
+        // 1v1 VS Bots runs the REAL MatchManager in-memory so rules, phases, Mulligan,
+        // Opening 2 Resources, 1-action alternation, CombatResolver, Triggers & Auras are 100% 1-to-1!
+        if (opponentNames != null && opponentNames.size() == 1) {
+            LocalBotMatchSession botSession = new LocalBotMatchSession(
+                    myName,
+                    opponentNames.getFirst(),
+                    deck,
+                    registry,
+                    validator,
+                    view -> {
+                        if (panelRef[0] != null) panelRef[0].updateView(view);
+                    },
+                    prompt -> {
+                        if (panelRef[0] != null) panelRef[0].showServerPrompt(prompt);
+                    },
+                    atk -> {
+                        if (panelRef[0] != null) panelRef[0].playAttackAnimation(atk);
+                    },
+                    () -> showMainMenu(MainMenuPanel.TAB_PLAY)
+            );
+            panel = new TabletopPanel(registry, botSession);
+            panelRef[0] = panel;
+            botSession.start();
+        } else {
+            // Multi-opponent sandbox preview (e.g. 3P Unranked preview)
+            LocalDemoMatch session = new LocalDemoMatch(
+                    myName,
+                    deck,
+                    opponentNames,
+                    registry,
+                    view -> {
+                        if (panelRef[0] != null) panelRef[0].updateView(view);
+                    },
+                    atk -> {
+                        if (panelRef[0] != null) panelRef[0].playAttackAnimation(atk);
+                    },
+                    () -> showMainMenu(MainMenuPanel.TAB_PLAY)
+            );
+            panel = new TabletopPanel(registry, session);
+            panelRef[0] = panel;
+            session.pushState();
+        }
 
         tabletopHolder.add(panel, BorderLayout.CENTER);
         tabletopHolder.revalidate();
@@ -136,6 +168,9 @@ public class CardGameFrame extends JFrame {
                 },
                 prompt -> {
                     if (panelRef[0] != null) panelRef[0].showServerPrompt(prompt);
+                },
+                atk -> {
+                    if (panelRef[0] != null) panelRef[0].playAttackAnimation(atk);
                 },
                 () -> showMainMenu(MainMenuPanel.TAB_PLAY)
         );

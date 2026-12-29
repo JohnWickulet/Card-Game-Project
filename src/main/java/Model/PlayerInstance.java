@@ -78,9 +78,8 @@ public class PlayerInstance {
                 break;
             }
             if (!resource.isTapped) {
-                resource.tap();
+                resource.tap(); // ResourceInstance.tap() already decrements owner.curResources
                 remaining--;
-                curResources--;
             }
         }
     }

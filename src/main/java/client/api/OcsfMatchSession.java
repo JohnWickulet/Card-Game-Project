@@ -26,6 +26,7 @@ public class OcsfMatchSession extends AbstractClient implements TabletopPanel.Ma
     private final CardRegistry registry;
     private final Consumer<MatchView> onStateUpdate;
     private final Consumer<MatchPromptSnapshot> onPromptUpdate;
+    private final Consumer<AttackEventSnapshot> onAttackEvent;
     private final Runnable onLeave;
 
     private final List<String> logEntries = new ArrayList<>();
@@ -50,12 +51,27 @@ public class OcsfMatchSession extends AbstractClient implements TabletopPanel.Ma
             Consumer<MatchPromptSnapshot> onPromptUpdate,
             Runnable onLeave
     ) {
+        this(host, port, myUsername, chosenDeck, registry, onStateUpdate, onPromptUpdate, null, onLeave);
+    }
+
+    public OcsfMatchSession(
+            String host,
+            int port,
+            String myUsername,
+            DeckData chosenDeck,
+            CardRegistry registry,
+            Consumer<MatchView> onStateUpdate,
+            Consumer<MatchPromptSnapshot> onPromptUpdate,
+            Consumer<AttackEventSnapshot> onAttackEvent,
+            Runnable onLeave
+    ) {
         super(host, port);
         this.myUsername = myUsername;
         this.chosenDeck = chosenDeck;
         this.registry = registry;
         this.onStateUpdate = onStateUpdate;
         this.onPromptUpdate = onPromptUpdate;
+        this.onAttackEvent = onAttackEvent;
         this.onLeave = onLeave;
     }
 
@@ -104,6 +120,17 @@ public class OcsfMatchSession extends AbstractClient implements TabletopPanel.Ma
             } catch (RuntimeException e) {
                 appendLog("[NET ERROR] Failed to decode prompt: " + e.getMessage());
                 emitCurrentView();
+            }
+            return;
+        }
+
+        if (text.startsWith(MatchProtocol.ATTACK_PREFIX)) {
+            try {
+                AttackEventSnapshot atk = MatchProtocol.decodeAttack(text);
+                if (atk != null && onAttackEvent != null) {
+                    SwingUtilities.invokeLater(() -> onAttackEvent.accept(atk));
+                }
+            } catch (RuntimeException ignored) {
             }
             return;
         }

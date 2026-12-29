@@ -16,6 +16,7 @@ import java.util.stream.Stream;
 import CustomExceptions.InsufficientManaException;
 import Utils.AbilityUtils;
 import Utils.CombatResolver;
+import server.db.MatchResultRecorder;
 import static MatchManagement.MatchManager.MatchPhase.*;
 import static Model.CardSpecs.Duration.*;
 
@@ -101,6 +102,9 @@ public class MatchManager implements Runnable {
 
     // Global (non-boardOnly) champion progress: player -> base champion id -> count
     private final Map<PlayerInstance, Map<String, Integer>> globalChampionProgress = new IdentityHashMap<>();
+    // Optional in-memory preloaded decks (used by local VS Bots MatchManager sessions)
+    private final Map<String, List<CardDefinition>> preloadedDecks = new ConcurrentHashMap<>();
+
     // Stable per-match numeric IDs for every live CardInstance (used by GUI #STATE / #PROMPT snapshots)
     private final Map<CardInstance, Integer> instanceIds = new IdentityHashMap<>();
     private int nextInstanceId = 1;
@@ -184,6 +188,15 @@ public class MatchManager implements Runnable {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    /**
+     * Registers an in-memory deck for a player/bot (used by local VS Bots sessions so
+     * bots can play through the exact same MatchManager rules without needing DB deck rows).
+     */
+    public void registerPreloadedDeck(String username, List<CardDefinition> cards) {
+        if (username == null || cards == null || cards.isEmpty()) return;
+        preloadedDecks.put(normalizeUsername(username), List.copyOf(cards));
     }
 
     public void submitEvent(MatchEvent event) {
@@ -543,7 +556,10 @@ public class MatchManager implements Runnable {
             int deckId = slot.deckId;
 
             try {
-                DeckInstance deck = loadAndValidateDeck(deckId);
+                List<CardDefinition> preloaded = preloadedDecks.get(normalizeUsername(username));
+                DeckInstance deck = (preloaded != null)
+                        ? new DeckInstance(new ArrayList<>(preloaded))
+                        : loadAndValidateDeck(deckId);
                 builtPlayers.add(new PlayerInstance(deck, username));
             } catch (IOException | RuntimeException e) {
                 failedUsers.add(username);
@@ -1314,6 +1330,19 @@ public class MatchManager implements Runnable {
         } else {
             transport.sendToAll("END: Match over! Winner: " + winner.username);
         }
+
+        // Persist match result, win/loss stats, and PvP ELO rating updates to Neon PostgreSQL
+        List<String> participants = players.stream().map(p -> p.username).toList();
+        boolean hasBot = participants.stream().anyMatch(u -> u != null && u.toLowerCase(Locale.ROOT).startsWith("bot_"));
+        String statsSummary = MatchResultRecorder.recordFinishedMatch(
+                participants,
+                winner == null ? "DRAW" : winner.username,
+                Math.max(1, roundNumber),
+                !hasBot
+        );
+        if (statsSummary != null) {
+            transport.sendToAll(statsSummary);
+        }
     }
 
     private void handleEnd(MatchEvent event) {
@@ -1657,10 +1686,10 @@ public class MatchManager implements Runnable {
 
         String target = validTarget.trim();
         int dotIndex = target.indexOf('.');
-        String baseType = dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target;
+        String baseType = (dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target).toUpperCase(Locale.ROOT);
         List<String> modifierList = dotIndex >= 0
                 ? Arrays.stream(target.substring(dotIndex + 1).split("\\+"))
-                .map(String::trim)
+                .map(MatchManager::normalizeFilterToken)
                 .filter(s -> !s.isBlank())
                 .toList()
                 : List.of();
@@ -1867,6 +1896,14 @@ public class MatchManager implements Runnable {
                     transport.sendToPlayer(active.username, "ATTACK: Illegal attack.");
                     return false;
                 }
+                transport.sendToAll(MatchProtocol.encodeAttack(new AttackEventSnapshot(
+                        getOrAssignInstanceId(attacker),
+                        active.username,
+                        null,
+                        defendingPlayer.username,
+                        result.damageToDefendingPlayer(),
+                        0
+                )));
                 transport.sendToAll("ATTACK: " + active.username + "'s "
                         + displayName(attacker.getDefinition()) + " attacked "
                         + defendingPlayer.username + " for "
@@ -1881,6 +1918,14 @@ public class MatchManager implements Runnable {
                     transport.sendToPlayer(active.username, "ATTACK: Illegal attack.");
                     return false;
                 }
+                transport.sendToAll(MatchProtocol.encodeAttack(new AttackEventSnapshot(
+                        getOrAssignInstanceId(attacker),
+                        active.username,
+                        getOrAssignInstanceId(defenderUnit),
+                        defenderUnit.getOwner().username,
+                        result.damageToDefenderUnit() + result.damageToDefendingPlayer(),
+                        result.damageToAttacker()
+                )));
                 StringBuilder summary = new StringBuilder("ATTACK: ")
                         .append(active.username).append("'s ")
                         .append(displayName(attacker.getDefinition()))
@@ -2263,10 +2308,10 @@ public class MatchManager implements Runnable {
         }
 
         int dotIndex = target.indexOf('.');
-        String baseType = dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target;
+        String baseType = (dotIndex >= 0 ? target.substring(0, dotIndex).trim() : target).toUpperCase(Locale.ROOT);
         List<String> modifierList = dotIndex >= 0
                 ? Arrays.stream(target.substring(dotIndex + 1).split("\\+"))
-                .map(String::trim)
+                .map(MatchManager::normalizeFilterToken)
                 .filter(s -> !s.isBlank())
                 .toList()
                 : List.of();
@@ -3645,10 +3690,10 @@ public class MatchManager implements Runnable {
         }
         String trimmed = filter.trim();
         int dotIndex = trimmed.indexOf('.');
-        String baseType = dotIndex >= 0 ? trimmed.substring(0, dotIndex).trim() : trimmed;
+        String baseType = (dotIndex >= 0 ? trimmed.substring(0, dotIndex).trim() : trimmed).toUpperCase(Locale.ROOT);
         List<String> qualifiers = dotIndex >= 0
                 ? Arrays.stream(trimmed.substring(dotIndex + 1).split("\\+"))
-                .map(String::trim)
+                .map(MatchManager::normalizeFilterToken)
                 .filter(s -> !s.isBlank())
                 .toList()
                 : List.of();
@@ -3684,6 +3729,16 @@ public class MatchManager implements Runnable {
             return false;
         }
         return true;
+    }
+
+    private static String normalizeFilterToken(String raw) {
+        if (raw == null) return "";
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        return switch (upper) {
+            case "YOUCTRL" -> "YOU_CTRL";
+            case "OPPCTRL" -> "OPP_CTRL";
+            default -> upper;
+        };
     }
 
     /**

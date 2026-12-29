@@ -45,7 +45,7 @@ public class MainMenuPanel extends JPanel {
 
         // Create the 4 tab pages
         homeTab    = new HomeTabPanel();
-        playTab    = new PlayTabPanel(backend, onLaunchMatch, onLaunchNetworkMatch);
+        playTab    = new PlayTabPanel(backend, registry, onEditDeck, onNewDeck, onLaunchMatch, onLaunchNetworkMatch);
         decksTab   = new DecksTabPanel(backend, registry, onEditDeck, onNewDeck);
         profileTab = new ProfileTabPanel(backend);
 

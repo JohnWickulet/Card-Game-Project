@@ -84,7 +84,7 @@ public class ProfileTabPanel extends JPanel {
             }
         }
 
-        int rating = (me != null) ? me.rating() : 1000;
+        int rating = (myRow != null) ? myRow.rating() : ((me != null) ? me.rating() : 1000);
         int wins = (myRow != null) ? myRow.wins() : 0;
         int losses = (myRow != null) ? myRow.losses() : 0;
         int totalMatches = wins + losses;
